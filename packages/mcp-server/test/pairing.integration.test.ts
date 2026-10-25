@@ -289,6 +289,46 @@ describe.runIf(!isWsl())("pairing outside WSL stays automatic", () => {
     }
   }, 20_000);
 
+  // Regression: a follower proxy whose hub exits used to be stranded. Nothing
+  // rebinds the port after the hub is gone, so the proxy burned its whole
+  // reconnect budget and exited with "hub ... has been unavailable for too
+  // long" — the error MCP clients showed. The proxy must take over as leader.
+  it("a follower proxy takes over as leader when its hub exits, and keeps serving tools", async () => {
+    const expected = await derivePairing({ timezone: TZ, platform: process.platform });
+    const home = newHome();
+    const hub = await spawnServer(expected.port, home);
+    await vi.waitFor(() => expect(hub.stderr()).toContain("leader on"), WAIT);
+
+    const env: Record<string, string> = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TZ };
+    const transport = new StdioClientTransport({ command: process.execPath, args: [entry], env, stderr: "pipe" });
+    const follower = new Client({ name: "follower", version: "0.0.0" }, { capabilities: {} });
+    let followerErr = "";
+    try {
+      await follower.connect(transport);
+      transport.stderr?.on("data", (d: Buffer) => { followerErr += d.toString(); });
+      await vi.waitFor(() => expect(followerErr).toContain("Joining as proxy"), { timeout: 10_000, interval: 50 });
+      expect(await listProfileTags(follower)).toEqual([]);
+
+      // Not hub.close(): that waits for the port to be free, and the follower grabs it.
+      await hub.client.close();
+      await vi.waitFor(() => expect(followerErr).toContain("took over as leader"), { timeout: 15_000, interval: 100 });
+      expect(await listProfileTags(follower)).toEqual([]);
+      expect(followerErr).not.toContain("unavailable for too long");
+
+      // And it is a real hub now: an extension can pair with it.
+      const ws = await connectExtension(expected.port, expected.token, "after-takeover");
+      try {
+        await vi.waitFor(async () => expect(await listProfileTags(follower)).toEqual(["after-takeover"]), WAIT);
+      } finally {
+        ws.close();
+      }
+    } finally {
+      await follower.close();
+      await waitPortFree(expected.port);
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 40_000);
+
   // Regression: MCP clients (Claude Code, OpenCode, ...) sometimes recycle
   // this process as part of their own session lifecycle — stop the old one,
   // start a fresh one. If the replacement's very first bind attempt lands

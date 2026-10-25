@@ -3,6 +3,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
+  type JSONRPCMessage,
 } from "@modelcontextprotocol/sdk/types.js";
 import { zodToJsonSchema } from "zod-to-json-schema";
 import { BridgeServer } from "./bridge.js";
@@ -40,7 +41,7 @@ function buildMcpServer(bridge: BridgeServer, cfg: Config): Server {
 }
 
 /** Leader role: bind the port, host extensions + proxies, speak stdio MCP to parent Claude Code. */
-async function runLeader(cfg: Config): Promise<void> {
+async function runLeader(cfg: Config, beforeStdio?: () => JSONRPCMessage[]): Promise<void> {
   const bridge = new BridgeServer({ token: cfg.token, timeoutMs: cfg.timeoutMs });
   await bridge.listen(cfg.port);
   console.error(
@@ -61,9 +62,11 @@ async function runLeader(cfg: Config): Promise<void> {
   });
 
   // Host this session's own stdio MCP as usual.
+  const inherited = beforeStdio?.() ?? [];
   const server = buildMcpServer(bridge, cfg);
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  for (const msg of inherited) transport.onmessage?.(msg);
 
   const shutdown = () => {
     bridge.close().catch((err) => console.error("[chromanche] close error:", err))
@@ -91,7 +94,16 @@ async function main(): Promise<void> {
   console.error(
     `[chromanche] port ${cfg.port} still in use after retrying — another Claude Code session is the leader. Joining as proxy.`,
   );
-  await runProxy(cfg);
+  await runProxy(cfg, async (stopProxy) => {
+    try {
+      await runLeader(cfg, stopProxy);
+      console.error("[chromanche] hub went away — took over as leader.");
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | undefined)?.code === "EADDRINUSE") return false;
+      throw err;
+    }
+  });
 }
 
 main().catch((err) => {

@@ -15,7 +15,17 @@ import type { Config } from "./config.js";
  * so the parent Claude Code session falls back to "no MCP connection"
  * rather than silently hanging.
  */
-export async function runProxy(cfg: Config): Promise<void> {
+export async function runProxy(
+  cfg: Config,
+  /**
+   * Called whenever the hub is gone. It should try to become the leader
+   * itself and resolve true once it has (passing `stopProxy` so this proxy
+   * releases stdio first), or false if someone else still holds the port.
+   * Without this, a proxy whose hub exited could never recover: nothing else
+   * rebinds the port, so it would burn its retry budget and exit.
+   */
+  takeover?: (stopProxy: () => JSONRPCMessage[]) => Promise<boolean>,
+): Promise<void> {
   const url = `ws://127.0.0.1:${cfg.port}`;
 
   // stdio transport: we use its framing (Content-Length headers) but not its
@@ -71,7 +81,18 @@ export async function runProxy(cfg: Config): Promise<void> {
         );
         process.exit(1);
       }
-      setTimeout(connect, delay);
+      const retry = () => { setTimeout(connect, delay); };
+      if (!takeover) {
+        retry();
+        return;
+      }
+      takeover(stopProxy).then(
+        (ok) => { if (!ok) retry(); },
+        (err) => {
+          console.error("[chromanche-proxy] takeover failed:", err);
+          retry();
+        },
+      );
     };
 
     next.on("close", () => {
@@ -112,4 +133,20 @@ export async function runProxy(cfg: Config): Promise<void> {
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
+
+  // Hand stdio over to a new leader: stop reconnecting and drop our listeners
+  // synchronously, so the leader's transport attaches in the same tick and no
+  // stdin data falls between the two.
+  // Returns the requests that arrived while the hub was unreachable, so the
+  // new leader can answer them instead of the client waiting forever.
+  function stopProxy(): JSONRPCMessage[] {
+    closedByUs = true;
+    process.off("SIGINT", shutdown);
+    process.off("SIGTERM", shutdown);
+    try { ws?.close(); } catch { /* ignore */ }
+    void stdio.close();
+    const buffered = pending;
+    pending = [];
+    return buffered;
+  }
 }
