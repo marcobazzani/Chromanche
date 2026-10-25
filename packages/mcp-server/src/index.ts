@@ -9,6 +9,7 @@ import { BridgeServer } from "./bridge.js";
 import { buildTools } from "./tools.js";
 import { loadConfig, type Config } from "./config.js";
 import { runProxy } from "./proxy.js";
+import { becomeLeaderWithRetry } from "./leader-retry.js";
 import { WebSocketServerTransport } from "./ws-transport.js";
 
 /** Build a fresh MCP Server wired to our tool set. One per stdio or proxy session. */
@@ -82,20 +83,15 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Default: try to become leader. On EADDRINUSE fall through to proxy.
-  try {
-    await runLeader(cfg);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code === "EADDRINUSE") {
-      console.error(
-        `[chromanche] port ${cfg.port} already in use — another Claude Code session is the leader. Joining as proxy.`,
-      );
-      await runProxy(cfg);
-      return;
-    }
-    throw err;
-  }
+  // Default: try to become leader, retrying through a transient EADDRINUSE.
+  // If the port is still taken once the retries run out, a real leader is
+  // live — join it as proxy.
+  const attempt = await becomeLeaderWithRetry(() => runLeader(cfg));
+  if (attempt.leader) return;
+  console.error(
+    `[chromanche] port ${cfg.port} still in use after retrying — another Claude Code session is the leader. Joining as proxy.`,
+  );
+  await runProxy(cfg);
 }
 
 main().catch((err) => {

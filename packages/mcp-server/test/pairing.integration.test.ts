@@ -288,4 +288,57 @@ describe.runIf(!isWsl())("pairing outside WSL stays automatic", () => {
       rmSync(home, { recursive: true, force: true });
     }
   }, 20_000);
+
+  // Regression: MCP clients (Claude Code, OpenCode, ...) sometimes recycle
+  // this process as part of their own session lifecycle — stop the old one,
+  // start a fresh one. If the replacement's very first bind attempt lands
+  // in the instant the old leader is still releasing the port, it used to
+  // take that one EADDRINUSE as "someone else is the real leader" and
+  // commit to proxy mode for good — even though nothing was left to proxy
+  // to, since the "leader" was mid-exit. It would then spend its whole
+  // reconnect budget failing to reach a hub that no longer existed and give
+  // up with a misleading "hub unavailable" error, instead of just binding
+  // the now-free port itself.
+  it("retries past a transient EADDRINUSE from a leader mid-shutdown instead of becoming a dead-end proxy", async () => {
+    const expected = await derivePairing({ timezone: TZ, platform: process.platform });
+    const home = newHome();
+
+    // Stand-in for the old process: holds the port, then lets go shortly
+    // after — well inside the new process's retry budget (8 * 250ms = 2s)
+    // but comfortably longer than the new process needs to start and make
+    // its first bind attempt.
+    const occupier = createServer();
+    await new Promise<void>((resolve, reject) => {
+      occupier.once("error", reject);
+      occupier.listen(expected.port, "127.0.0.1", () => resolve());
+    });
+    let released = false;
+    const releaseTimer = setTimeout(() => { released = true; occupier.close(); }, 1000);
+
+    // Spawn without the usual waitPortFree preflight: the whole point is to
+    // start while the port is still held.
+    const env: Record<string, string> = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TZ };
+    const transport = new StdioClientTransport({ command: process.execPath, args: [entry], env, stderr: "pipe" });
+    const client = new Client({ name: "pairing-test", version: "0.0.0" }, { capabilities: {} });
+    let stderrBuf = "";
+
+    try {
+      await client.connect(transport);
+      // Paused-mode stream: anything written before this listener is buffered, not lost.
+      transport.stderr?.on("data", (d: Buffer) => { stderrBuf += d.toString(); });
+      await vi.waitFor(
+        () => expect(stderrBuf).toContain(`leader on ws://127.0.0.1:${expected.port}.`),
+        { timeout: 10_000, interval: 50 },
+      );
+      // The retry has to have actually been exercised, not skated past it.
+      expect(released).toBe(true);
+      expect(stderrBuf).not.toContain("Joining as proxy");
+    } finally {
+      clearTimeout(releaseTimer);
+      try { occupier.close(); } catch { /* already closed */ }
+      await client.close();
+      await waitPortFree(expected.port);
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 20_000);
 });
