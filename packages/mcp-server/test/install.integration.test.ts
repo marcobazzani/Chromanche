@@ -404,7 +404,7 @@ describe("install.sh under WSL", () => {
     expect(existsSync(join(home, ".chromanche", "extension", "manifest.json"))).toBe(true);
   });
 
-  it("creates the pairing token and tells the user exactly what to enter in the popup", () => {
+  it("creates the pairing token and tells the user exactly what to enter in the pairing settings", () => {
     writeFakeUname("Linux", WSL2_KERNEL);
     fakeWindows();
 
@@ -415,13 +415,13 @@ describe("install.sh under WSL", () => {
     // Same format the server accepts (packages/mcp-server/src/wsl.ts), 0600.
     expect(token).toMatch(/^wsl_[0-9a-f]{64}$/);
     expect(statSync(tokenFile).mode & 0o777).toBe(0o600);
-    expect(stdout).toContain('Pair the extension (needed once under WSL): click the Chromanche\n     icon, open "Advanced — override pairing", enter\n');
+    expect(stdout).toContain('Pair the extension (needed once under WSL): click the Chromanche\n     icon, open Settings (⚙) → "Advanced — override pairing", enter\n');
     expect(stdout).toContain(`       Port:   48765\n       Token:  ${token}\n`);
     expect(stdout).toContain(`The token is kept in ${tokenFile}`);
     expect(stdout).not.toContain("Pairing is automatic");
   });
 
-  it("keeps the existing token on re-install, so the popup stays paired", () => {
+  it("keeps the existing token on re-install, so the extension stays paired", () => {
     writeFakeUname("Linux", WSL2_KERNEL);
     fakeWindows();
     runCapture();
@@ -492,7 +492,7 @@ describe("install.sh under WSL", () => {
     expect(existsSync(winExt())).toBe(false);
     expect(stdout).toContain(`select:\n       ${join(home, ".chromanche", "extension")}\n`);
     expect(stdout).not.toContain("Windows copy:");
-    // Outside WSL pairing stays automatic: no token created, no popup steps.
+    // Outside WSL pairing stays automatic: no token created, no pairing steps.
     expect(stdout).toContain("Pairing is automatic");
     expect(stdout).not.toContain("Pair the extension");
     expect(existsSync(join(home, ".chromanche", "token"))).toBe(false);

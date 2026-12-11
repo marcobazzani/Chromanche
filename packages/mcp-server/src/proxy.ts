@@ -1,8 +1,26 @@
 import WebSocket from "ws";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import type { Config } from "./config.js";
+
+/** Who this MCP client session is, sent in the proxy hello so the hub can list it in the side panel. */
+export interface ProxyIdentity {
+  sessionId: string;
+  cwd: string;
+  pid: number;
+}
+
+export interface RunProxyOptions {
+  identity?: ProxyIdentity;
+  /**
+   * Called whenever the hub is gone. It should try to become the leader
+   * itself and resolve true once it has (passing `stopProxy` so this proxy
+   * releases stdio first), or false if someone else still holds the port.
+   * Without this, a proxy whose hub exited could never recover: nothing else
+   * rebinds the port, so it would burn its retry budget and exit.
+   */
+  takeover?: (stopProxy: () => JSONRPCMessage[]) => Promise<boolean>;
+}
 
 /**
  * Follower role: forward stdio MCP ↔ hub's WS. No port binding, no tool logic.
@@ -15,17 +33,7 @@ import type { Config } from "./config.js";
  * so the parent Claude Code session falls back to "no MCP connection"
  * rather than silently hanging.
  */
-export async function runProxy(
-  cfg: Config,
-  /**
-   * Called whenever the hub is gone. It should try to become the leader
-   * itself and resolve true once it has (passing `stopProxy` so this proxy
-   * releases stdio first), or false if someone else still holds the port.
-   * Without this, a proxy whose hub exited could never recover: nothing else
-   * rebinds the port, so it would burn its retry budget and exit.
-   */
-  takeover?: (stopProxy: () => JSONRPCMessage[]) => Promise<boolean>,
-): Promise<void> {
+export async function runProxy(cfg: Config, { identity, takeover }: RunProxyOptions = {}): Promise<void> {
   const url = `ws://127.0.0.1:${cfg.port}`;
 
   // stdio transport: we use its framing (Content-Length headers) but not its
@@ -47,7 +55,7 @@ export async function runProxy(
 
     next.on("open", () => {
       if (ws !== next) return;
-      next.send(JSON.stringify({ type: "mcp-proxy-hello", token: cfg.token }));
+      next.send(JSON.stringify({ type: "mcp-proxy-hello", token: cfg.token, ...identity }));
       connected = true;
       attempt = 0;
       // Flush anything the model sent before we were connected.

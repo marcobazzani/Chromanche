@@ -527,9 +527,9 @@ esac
 
 # Under WSL, automatic pairing can't work reliably (WSL and Chrome on Windows
 # often see different timezones), so the server uses a fixed port and a random
-# token that the user enters in the extension popup once. Keep WSL_PORT and
-# the token format in sync with packages/mcp-server/src/wsl.ts. The token is
-# created here so it can be shown below; the server reuses it.
+# token that the user enters in the extension's pairing settings once. Keep
+# WSL_PORT and the token format in sync with packages/mcp-server/src/wsl.ts.
+# The token is created here so it can be shown below; the server reuses it.
 WSL_PORT=48765
 if [ "$IS_WSL" = "1" ]; then
   TOKEN_FILE="${INSTALL_DIR}/token"
@@ -547,7 +547,7 @@ _pair_steps() {
   if [ "$IS_WSL" = "1" ]; then
     cat <<EOF
   5. Pair the extension (needed once under WSL): click the Chromanche
-     icon, open "Advanced — override pairing", enter
+     icon, open Settings (⚙) → "Advanced — override pairing", enter
        Port:   ${WSL_PORT}
        Token:  ${WSL_TOKEN}
      and click "Save override". The token is kept in ${TOKEN_FILE}
@@ -564,7 +564,7 @@ EOF
   token and port from your timezone + OS. No paste needed. If you ever
   need to override (port conflict, multi-user workstation), set
   CHROMANCHE_TOKEN / CHROMANCHE_PORT on the server and paste matching
-  values in the extension popup's advanced section.
+  values in the extension's Settings (⚙) → Advanced section.
 EOF
   fi
 }

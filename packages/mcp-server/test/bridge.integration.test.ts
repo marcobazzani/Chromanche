@@ -229,4 +229,119 @@ describe("BridgeServer integration", () => {
     await followerClosed;
     expect(follower.readyState).toBe(WebSocket.CLOSED);
   });
+
+  // --- extension → hub requests and hub → extension events (side-panel chat) ---
+
+  async function connectExtension(profile: string): Promise<{ ws: WebSocket; frames: any[] }> {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+    const frames: any[] = [];
+    ws.on("message", (raw) => frames.push(JSON.parse(raw.toString())));
+    await new Promise<void>((r) => ws.once("open", () => r()));
+    ws.send(JSON.stringify({ type: "hello", token: "secret-token", profile, label: profile }));
+    await vi.waitFor(() => {
+      if (!server.listProfiles().some((p) => p.tag === profile)) throw new Error(`${profile} not authed`);
+    });
+    return { ws, frames };
+  }
+
+  it("hands the proxy hello's session metadata to the proxy handler", async () => {
+    const handoff = vi.fn();
+    server.setProxyHandler((_ws, hello) => handoff(hello));
+    const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+    await new Promise<void>((r) => ws.once("open", () => r()));
+    ws.send(JSON.stringify({ type: "mcp-proxy-hello", token: "secret-token", sessionId: "mcp-1", cwd: "/w/app", pid: 99 }));
+    await vi.waitFor(() => expect(handoff).toHaveBeenCalledTimes(1));
+    expect(handoff.mock.calls[0]![0]).toEqual({ type: "mcp-proxy-hello", token: "secret-token", sessionId: "mcp-1", cwd: "/w/app", pid: 99 });
+    ws.close();
+  });
+
+  it("answers JSON-RPC requests from an authenticated extension via the request handler", async () => {
+    const seen: Array<{ method: string; params: unknown; profile: string }> = [];
+    server.setRequestHandler(async (method, params, from) => {
+      seen.push({ method, params, profile: from.profile });
+      return { echoed: params };
+    });
+    const { ws, frames } = await connectExtension("work");
+    ws.send(JSON.stringify({ jsonrpc: "2.0", id: "c1", method: "chat.listSessions", params: { includeDisconnected: true } }));
+    await vi.waitFor(() => expect(frames.find((f) => f.id === "c1")).toBeDefined());
+    expect(frames.find((f) => f.id === "c1")).toEqual({ jsonrpc: "2.0", id: "c1", result: { echoed: { includeDisconnected: true } } });
+    expect(seen).toEqual([{ method: "chat.listSessions", params: { includeDisconnected: true }, profile: "work" }]);
+    ws.close();
+  });
+
+  it("returns handler errors (with their code) and method-not-found when no handler is set", async () => {
+    const { ws, frames } = await connectExtension("work");
+    ws.send(JSON.stringify({ jsonrpc: "2.0", id: "c1", method: "chat.listSessions", params: {} }));
+    await vi.waitFor(() => expect(frames.find((f) => f.id === "c1")).toBeDefined());
+    expect(frames.find((f) => f.id === "c1").error.code).toBe(-32601);
+
+    server.setRequestHandler(async () => {
+      throw Object.assign(new Error("bad params"), { code: -32602 });
+    });
+    ws.send(JSON.stringify({ jsonrpc: "2.0", id: "c2", method: "chat.sendMessage", params: {} }));
+    await vi.waitFor(() => expect(frames.find((f) => f.id === "c2")).toBeDefined());
+    expect(frames.find((f) => f.id === "c2")).toEqual({ jsonrpc: "2.0", id: "c2", error: { code: -32602, message: "bad params" } });
+
+    server.setRequestHandler(async () => {
+      throw new Error("plain failure");
+    });
+    ws.send(JSON.stringify({ jsonrpc: "2.0", id: "c3", method: "chat.sendMessage", params: {} }));
+    await vi.waitFor(() => expect(frames.find((f) => f.id === "c3")).toBeDefined());
+    expect(frames.find((f) => f.id === "c3").error).toEqual({ code: -32000, message: "plain failure" });
+    ws.close();
+  });
+
+  it("extension requests and responses to server calls share the socket without cross-talk", async () => {
+    let releaseHub!: () => void;
+    server.setRequestHandler(() => new Promise((r) => { releaseHub = () => r({ from: "hub" }); }));
+    const { ws, frames } = await connectExtension("work");
+    // The extension answers our tool call only after sending its own request.
+    ws.on("message", (raw) => {
+      const msg = JSON.parse(raw.toString());
+      if (msg.method === "tabs.list") {
+        ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "chat.listSessions", params: {} }));
+        ws.send(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: [{ tabId: 3 }] }));
+      }
+    });
+    const toolResult = await server.call("tabs.list", {}, "work");
+    expect(toolResult).toEqual([{ tabId: 3 }]);
+    // Same numeric id (1) in the other direction is a separate id space.
+    releaseHub();
+    await vi.waitFor(() => expect(frames.find((f) => f.id === 1 && "result" in f)).toBeDefined());
+    expect(frames.find((f) => f.id === 1 && "result" in f).result).toEqual({ from: "hub" });
+    ws.close();
+  });
+
+  it("broadcastEvent pushes schema-checked event frames to every connected profile", async () => {
+    const a = await connectExtension("work");
+    const b = await connectExtension("personal");
+    const ev = {
+      type: "event" as const,
+      event: "chat.sessions" as const,
+      data: {
+        sessions: [{
+          sessionId: "mcp-1", title: "Claude Code · app", kind: "mcp" as const, state: "idle" as const,
+          connectedAt: 1, lastActivityAt: 1, queuedCount: 0, messageCount: 0,
+        }],
+      },
+    };
+    server.broadcastEvent(ev);
+    await vi.waitFor(() => {
+      expect(a.frames).toContainEqual(ev);
+      expect(b.frames).toContainEqual(ev);
+    });
+    expect(() => server.broadcastEvent({ type: "event", event: "chat.nope" } as any)).toThrow();
+    a.ws.close(); b.ws.close();
+  });
+
+  it("ignores requests from a socket that never authenticated", async () => {
+    const handler = vi.fn(async () => ({}));
+    server.setRequestHandler(handler);
+    const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+    await new Promise<void>((r) => ws.once("open", () => r()));
+    ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "chat.listSessions", params: {} }));
+    const code = await new Promise<number>((r) => ws.once("close", (c) => r(c)));
+    expect(code).toBe(4003);
+    expect(handler).not.toHaveBeenCalled();
+  });
 });

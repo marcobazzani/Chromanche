@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, mkdirSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
 import { build, type Options } from "tsup";
@@ -124,6 +124,22 @@ async function listProfileTags(client: Client): Promise<string[]> {
   return (JSON.parse(content[0]!.text) as Array<{ tag: string }>).map((p) => p.tag);
 }
 
+/** A JSON-RPC request from the "extension" to the hub (what the side panel does through the service worker). */
+function extensionCall<T = any>(ws: WebSocket, method: string, params: unknown): Promise<T> {
+  const id = `c${Math.random().toString(16).slice(2)}`;
+  return new Promise<T>((resolve, reject) => {
+    const onMessage = (raw: WebSocket.RawData) => {
+      const msg = JSON.parse(raw.toString());
+      if (msg.id !== id) return;
+      ws.off("message", onMessage);
+      if (msg.error) reject(new Error(msg.error.message));
+      else resolve(msg.result as T);
+    };
+    ws.on("message", onMessage);
+    ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+  });
+}
+
 const WAIT = { timeout: 5000, interval: 50 };
 const WSL_ENV = { WSL_DISTRO_NAME: "Ubuntu-Test" };
 
@@ -134,12 +150,12 @@ describe.runIf(process.platform === "linux")("pairing under WSL (simulated on Li
     try {
       await vi.waitFor(() => expect(s.stderr()).toContain(`leader on ws://127.0.0.1:${WSL_PORT}.`), WAIT);
       expect(s.stderr()).toContain(`(wsl; file: ${tokenFile(home)})`);
-      expect(s.stderr()).toContain(`[chromanche] open the Chromanche extension popup in Chrome, expand "Advanced — override pairing", set Port to ${WSL_PORT}`);
+      expect(s.stderr()).toContain(`[chromanche] click the Chromanche toolbar icon in Chrome to open its side panel, open Settings (⚙), expand "Advanced — override pairing", set Port to ${WSL_PORT}`);
       const token = readFileSync(tokenFile(home), "utf8");
       expect(token).toMatch(WSL_TOKEN_RE);
       expect(statSync(tokenFile(home)).mode & 0o777).toBe(0o600);
 
-      // What the user does in the popup: port + token from ~/.chromanche/token.
+      // What the user does in the side panel's pairing settings: port + token from ~/.chromanche/token.
       const ws = await connectExtension(WSL_PORT, token, "win-chrome");
       try {
         await vi.waitFor(async () => expect(await listProfileTags(s.client)).toEqual(["win-chrome"]), WAIT);
@@ -167,7 +183,7 @@ describe.runIf(process.platform === "linux")("pairing under WSL (simulated on Li
     }
   }, 20_000);
 
-  it("keeps the same token across restarts, so the popup never has to be re-paired", async () => {
+  it("keeps the same token across restarts, so the extension never has to be re-paired", async () => {
     const home = newHome();
     try {
       const first = await spawnServer(WSL_PORT, home, WSL_ENV);
@@ -381,4 +397,64 @@ describe.runIf(!isWsl())("pairing outside WSL stays automatic", () => {
       rmSync(home, { recursive: true, force: true });
     }
   }, 20_000);
+});
+
+describe.runIf(!isWsl())("side-panel chat across real MCP server processes", () => {
+  // Real binaries: the follower announces itself through proxy.ts's hello, and
+  // keeps its chat session id when it takes over as leader.
+  it("lists leader and follower sessions, routes a panel message to the follower, and keeps its id across takeover", async () => {
+    const expected = await derivePairing({ timezone: TZ, platform: process.platform });
+    const home = newHome();
+    const hub = await spawnServer(expected.port, home);
+    await vi.waitFor(() => expect(hub.stderr()).toContain("leader on"), WAIT);
+
+    const env: Record<string, string> = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TZ };
+    const transport = new StdioClientTransport({ command: process.execPath, args: [entry], env, stderr: "pipe" });
+    const follower = new Client({ name: "follower-agent", version: "1.2.3" }, { capabilities: {} });
+    let followerErr = "";
+    let ws: WebSocket | undefined;
+    try {
+      await follower.connect(transport);
+      transport.stderr?.on("data", (d: Buffer) => { followerErr += d.toString(); });
+      await vi.waitFor(() => expect(followerErr).toContain("Joining as proxy"), { timeout: 10_000, interval: 50 });
+
+      ws = await connectExtension(expected.port, expected.token, "panel");
+      type Listed = { sessions: Array<{ sessionId: string; title: string; clientName?: string; cwd?: string; pid?: number; state: string }> };
+      let listed: Listed = { sessions: [] };
+      await vi.waitFor(async () => {
+        listed = await extensionCall<Listed>(ws!, "chat.listSessions", {});
+        expect(listed.sessions.map((s) => s.clientName).sort()).toEqual(["follower-agent", "pairing-test"]);
+      }, WAIT);
+      const mine = listed.sessions.find((s) => s.clientName === "follower-agent")!;
+      expect(mine).toMatchObject({ cwd: process.cwd(), state: "idle", title: `follower-agent · ${basename(process.cwd())}` });
+      expect(mine.pid).toBeGreaterThan(0);
+      expect(mine.sessionId).toMatch(/^mcp-[0-9a-f]{12}$/);
+
+      // The panel's message reaches the follower's chat_wait through the hub.
+      const waiting = follower.callTool({ name: "chat_wait", arguments: { timeoutMs: 10_000 } });
+      await vi.waitFor(async () => {
+        const { sessions } = await extensionCall<Listed>(ws!, "chat.listSessions", {});
+        expect(sessions.find((s) => s.sessionId === mine.sessionId)?.state).toBe("listening");
+      }, WAIT);
+      await extensionCall(ws, "chat.sendMessage", { sessionId: mine.sessionId, text: "hello follower" });
+      const got = JSON.parse(((await waiting).content as Array<{ text: string }>)[0]!.text);
+      expect(got).toMatchObject({ sessionId: mine.sessionId, timedOut: false });
+      expect(got.messages.map((m: { text: string }) => m.text)).toEqual(["hello follower"]);
+
+      // The leader exits; the follower becomes the hub under the same session id.
+      ws.close();
+      await hub.client.close();
+      await vi.waitFor(() => expect(followerErr).toContain("took over as leader"), { timeout: 15_000, interval: 100 });
+      ws = await connectExtension(expected.port, expected.token, "panel");
+      await vi.waitFor(async () => {
+        const { sessions } = await extensionCall<Listed>(ws!, "chat.listSessions", {});
+        expect(sessions.map((s) => s.sessionId)).toEqual([mine.sessionId]);
+      }, WAIT);
+    } finally {
+      ws?.close();
+      await follower.close();
+      await waitPortFree(expected.port);
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 40_000);
 });

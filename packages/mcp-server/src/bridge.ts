@@ -5,11 +5,26 @@ import {
   ProxyHelloSchema,
   RpcRequestSchema,
   RpcResponseSchema,
+  ServerEventSchema,
+  type ProxyHello,
+  type RpcRequest,
   type RpcResponse,
   type ProfileInfo,
+  type ServerEvent,
 } from "@chromanche/shared";
 
-export type ProxyHandler = (ws: WebSocket) => void;
+export type ProxyHandler = (ws: WebSocket, hello: ProxyHello) => void;
+
+/**
+ * Answers JSON-RPC requests an authenticated extension sends to the hub (the
+ * side panel's chat methods). Throw an Error — optionally carrying a numeric
+ * `code` — to send a JSON-RPC error back.
+ */
+export type ExtensionRequestHandler = (
+  method: string,
+  params: unknown,
+  from: { profile: string },
+) => Promise<unknown>;
 
 export interface Correlator {
   register<T = unknown>(id: number): Promise<T>;
@@ -78,6 +93,7 @@ export class BridgeServer {
   private token: string;
   private timeoutMs: number;
   private proxyHandler?: ProxyHandler;
+  private requestHandler?: ExtensionRequestHandler;
 
   constructor(opts: { token: string; timeoutMs: number }) {
     this.token = opts.token;
@@ -92,6 +108,15 @@ export class BridgeServer {
    */
   setProxyHandler(handler: ProxyHandler): void {
     this.proxyHandler = handler;
+  }
+
+  /**
+   * Register the handler for requests coming FROM authenticated extensions
+   * (the reverse direction of call()). Without one, such requests get a
+   * method-not-found error.
+   */
+  setRequestHandler(handler: ExtensionRequestHandler): void {
+    this.requestHandler = handler;
   }
 
   async listen(port: number): Promise<number> {
@@ -149,7 +174,7 @@ export class BridgeServer {
           // Remove our message listeners — ownership transfers to proxy handler.
           ws.removeAllListeners("message");
           ws.removeAllListeners("close");
-          this.proxyHandler(ws);
+          this.proxyHandler(ws, proxy.data);
           return;
         }
         const hello = ClientHelloSchema.safeParse(parsed);
@@ -190,9 +215,16 @@ export class BridgeServer {
       if (typeof parsed === "object" && parsed !== null && (parsed as { type?: unknown }).type === "ping") {
         return;
       }
-      // After auth: incoming frames are responses to our requests.
+      if (!profile) return;
+      // A request from the extension (the side panel's chat calls).
+      if (typeof parsed === "object" && parsed !== null && "method" in parsed) {
+        const req = RpcRequestSchema.safeParse(parsed);
+        if (req.success) void this.answerExtensionRequest(ws, req.data, profile);
+        return;
+      }
+      // Otherwise: a response to one of our requests.
       const resp = RpcResponseSchema.safeParse(parsed);
-      if (!resp.success || !profile) return;
+      if (!resp.success) return;
       const entry = this.extensions.get(profile);
       if (entry && entry.ws === ws) entry.corr.resolve(resp.data);
     });
@@ -257,6 +289,39 @@ export class BridgeServer {
       if (e.ws.readyState === WebSocket.OPEN) return true;
     }
     return false;
+  }
+
+  /** Push an event frame to every connected extension (all profiles). */
+  broadcastEvent(event: ServerEvent): void {
+    const frame = JSON.stringify(ServerEventSchema.parse(event));
+    for (const e of this.extensions.values()) {
+      if (e.ws.readyState !== WebSocket.OPEN) continue;
+      try { e.ws.send(frame); } catch { /* socket closing — its close handler cleans up */ }
+    }
+  }
+
+  private async answerExtensionRequest(ws: WebSocket, req: RpcRequest, profile: string): Promise<void> {
+    let resp: RpcResponse;
+    if (!this.requestHandler) {
+      resp = { jsonrpc: "2.0", id: req.id, error: { code: -32601, message: `method not found: ${req.method}` } };
+    } else {
+      try {
+        const result = await this.requestHandler(req.method, req.params, { profile });
+        resp = { jsonrpc: "2.0", id: req.id, result: result ?? null };
+      } catch (e) {
+        const code = (e as { code?: unknown } | undefined)?.code;
+        resp = {
+          jsonrpc: "2.0",
+          id: req.id,
+          error: {
+            code: typeof code === "number" && Number.isInteger(code) ? code : -32000,
+            message: e instanceof Error ? e.message : String(e),
+          },
+        };
+      }
+    }
+    if (ws.readyState !== WebSocket.OPEN) return;
+    try { ws.send(JSON.stringify(resp)); } catch { /* socket closing */ }
   }
 
   listProfiles(): ProfileInfo[] {

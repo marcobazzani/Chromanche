@@ -70,7 +70,7 @@ describe("ensureWslToken", () => {
     expect(ensureWslToken(join(dir, "other"))).not.toBe(token);
   });
 
-  it("reuses an existing token, so the value pasted into the popup stays valid", () => {
+  it("reuses an existing token, so the value pasted into the pairing settings stays valid", () => {
     const first = ensureWslToken(file);
     expect(ensureWslToken(file)).toBe(first);
   });
@@ -99,7 +99,8 @@ describe("ensureWslToken", () => {
 describe("wslPairingHelp", () => {
   const help = wslPairingHelp(48765, "/home/me/.chromanche/token");
 
-  it("gives the exact popup steps with the port and where to read the token", () => {
+  it("gives the exact side-panel steps with the port and where to read the token", () => {
+    expect(help).toContain("open its side panel, open Settings (⚙)");
     expect(help).toContain('"Advanced — override pairing"');
     expect(help).toContain("set Port to 48765");
     expect(help).toContain("cat /home/me/.chromanche/token");

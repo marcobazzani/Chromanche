@@ -56,7 +56,7 @@ export function isWsl(deps: WslDetectionDeps = defaultWslDeps): boolean {
  * Return the WSL pairing token stored in `file`, generating it on first use.
  * Random (unlike derived tokens, a web page can't compute it), 0600, and
  * reused across restarts and re-installs so the value pasted into the
- * extension popup stays valid. install.sh applies the same rule.
+ * extension's pairing settings stays valid. install.sh applies the same rule.
  */
 export function ensureWslToken(file: string): string {
   try {
@@ -84,7 +84,7 @@ export function ensureWslToken(file: string): string {
 export function wslPairingHelp(port: number, tokenFile: string): string {
   return [
     "The MCP server runs in WSL, so the Chrome extension has to be paired by hand once:",
-    `open the Chromanche extension popup in Chrome, expand "Advanced — override pairing", set Port to ${port} and Token to the contents of ${tokenFile} (run: cat ${tokenFile}), then click "Save override".`,
+    `click the Chromanche toolbar icon in Chrome to open its side panel, open Settings (⚙), expand "Advanced — override pairing", set Port to ${port} and Token to the contents of ${tokenFile} (run: cat ${tokenFile}), then click "Save override".`,
     `If it still doesn't connect, check from Windows PowerShell that the port is reachable: Test-NetConnection 127.0.0.1 -Port ${port}`,
   ].join("\n");
 }

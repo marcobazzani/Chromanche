@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Chromanche</title>
+    <link rel="stylesheet" href="./sidepanel.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <span id="conn" class="conn" data-status="unknown" role="img" aria-label="Starting…" title="Starting…"></span>
+      <select id="session" class="session" aria-label="Chat session"></select>
+      <button id="new-chat" class="icon-btn" type="button" title="New chat — any agent can join it" aria-label="New chat">＋</button>
+      <button id="toggle-settings" class="icon-btn" type="button" title="Settings" aria-label="Settings" aria-expanded="false" aria-controls="settings">⚙</button>
+    </header>
+
+    <section id="settings" class="settings" hidden>
+      <p id="status-line" class="status-line">Status: …</p>
+      <p id="pairing" class="hint"></p>
+      <label>Profile label (shown to agents)
+        <input id="profileLabel" type="text" maxlength="64" placeholder="e.g. Work, Personal" />
+      </label>
+      <button id="saveLabel" type="button">Save label</button>
+      <details id="advanced">
+        <summary>Advanced — override pairing</summary>
+        <p class="hint">
+          Token and port are normally derived automatically and match the MCP server.
+          Fill these in if the MCP server runs in WSL (the installer prints the values;
+          the token is in <code>~/.chromanche/token</code> inside WSL) or if you've set
+          <code>CHROMANCHE_TOKEN</code> / <code>CHROMANCHE_PORT</code> on the server side.
+        </p>
+        <label>Port
+          <input id="port" type="number" min="1" max="65535" step="1" placeholder="auto" />
+        </label>
+        <label>Token
+          <input id="token" type="text" placeholder="auto" autocomplete="off" spellcheck="false" />
+        </label>
+        <div class="row">
+          <button id="save" type="button">Save override</button>
+          <button id="clear" type="button" class="secondary">Clear override</button>
+        </div>
+      </details>
+      <p id="settings-msg" class="hint" role="status"></p>
+    </section>
+
+    <section id="banner" class="banner" role="status" hidden></section>
+
+    <main id="messages" class="messages" role="log" aria-live="polite" aria-label="Messages"></main>
+
+    <p id="toast" class="toast" role="alert" hidden></p>
+
+    <form id="composer" class="composer">
+      <textarea id="input" rows="2" placeholder="Message the agent…" aria-label="Message"></textarea>
+      <button id="send" type="submit">Send</button>
+    </form>
+
+    <script type="module" src="./sidepanel.ts"></script>
+  </body>
+</html>

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { nextBackoffMs, WsClient } from "../src/ws-client.js";
+import { nextBackoffMs, ServerCallError, WsClient } from "../src/ws-client.js";
 import { Dispatcher } from "../src/dispatcher.js";
 
 describe("nextBackoffMs", () => {
@@ -142,5 +142,151 @@ describe("WsClient reconnect timer hygiene", () => {
     await vi.advanceTimersByTimeAsync(60_000);
     expect(sockets.length).toBe(2);
     expect(sockets[1]!.readyState).toBe(1);
+  });
+});
+
+describe("WsClient bidirectional RPC + server events", () => {
+  const sockets: FakeWebSocket[] = [];
+
+  class FakeWebSocket {
+    static OPEN = 1;
+    readyState = 0;
+    listeners: Record<string, ((ev: any) => void)[]> = {};
+    sent: string[] = [];
+    constructor(public url: string) {
+      sockets.push(this);
+    }
+    addEventListener(type: string, cb: (ev: any) => void) {
+      (this.listeners[type] ||= []).push(cb);
+    }
+    dispatch(type: string, ev: any) {
+      for (const cb of this.listeners[type] ?? []) cb(ev);
+    }
+    /** Deliver a frame from the "server". */
+    receive(frame: unknown) {
+      this.dispatch("message", { data: JSON.stringify(frame) });
+    }
+    send(s: string) { this.sent.push(s); }
+    sentFrames(): any[] { return this.sent.map((s) => JSON.parse(s)); }
+    close() { this.readyState = 3; this.dispatch("close", { code: 1006 }); }
+  }
+
+  beforeEach(() => {
+    sockets.length = 0;
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  async function openClient(extra: Partial<ConstructorParameters<typeof WsClient>[0]> = {}, dispatcher = new Dispatcher()) {
+    const client = new WsClient(
+      { url: "ws://127.0.0.1:0", getToken: async () => "tokentoken", onStatus: () => {}, ...extra },
+      dispatcher,
+    );
+    client.start();
+    await vi.advanceTimersByTimeAsync(0);
+    const ws = sockets.at(-1)!;
+    ws.readyState = 1;
+    ws.dispatch("open", {});
+    return { client, ws };
+  }
+
+  it("call() rejects right away when not connected", async () => {
+    const client = new WsClient({ url: "ws://127.0.0.1:0", getToken: async () => "tokentoken", onStatus: () => {} }, new Dispatcher());
+    expect(client.isReady()).toBe(false);
+    await expect(client.call("chat.listSessions", {})).rejects.toThrow(/not connected/);
+  });
+
+  it("call() sends a JSON-RPC request after the hello and resolves with the matching response", async () => {
+    const { client, ws } = await openClient();
+    expect(client.isReady()).toBe(true);
+    const p = client.call("chat.listSessions", { includeDisconnected: true });
+    const frames = ws.sentFrames();
+    expect(frames[0]).toMatchObject({ type: "hello" });
+    const req = frames[1];
+    expect(req).toMatchObject({ jsonrpc: "2.0", method: "chat.listSessions", params: { includeDisconnected: true } });
+    expect(typeof req.id).toBe("string");
+    ws.receive({ jsonrpc: "2.0", id: req.id, result: { sessions: [] } });
+    await expect(p).resolves.toEqual({ sessions: [] });
+  });
+
+  it("concurrent calls resolve independently, out of order", async () => {
+    const { client, ws } = await openClient();
+    const a = client.call("chat.getMessages", { sessionId: "a" });
+    const b = client.call("chat.getMessages", { sessionId: "b" });
+    const [, reqA, reqB] = ws.sentFrames();
+    ws.receive({ jsonrpc: "2.0", id: reqB.id, result: "B" });
+    ws.receive({ jsonrpc: "2.0", id: reqA.id, result: "A" });
+    await expect(a).resolves.toBe("A");
+    await expect(b).resolves.toBe("B");
+  });
+
+  it("rejects with the server's error message and code", async () => {
+    const { client, ws } = await openClient();
+    const p = client.call("chat.sendMessage", {});
+    const req = ws.sentFrames()[1];
+    ws.receive({ jsonrpc: "2.0", id: req.id, error: { code: -32602, message: "invalid params" } });
+    await expect(p).rejects.toMatchObject({ message: "invalid params", code: -32602 });
+    expect((await p.catch((e) => e)) instanceof ServerCallError).toBe(true);
+  });
+
+  it("times out with a hint when the server never answers (e.g. an older server)", async () => {
+    const { client } = await openClient({ callTimeoutMs: 1_000 });
+    const p = client.call("chat.listSessions", {});
+    const assertion = expect(p).rejects.toThrow(/did not answer chat.listSessions within 1s/);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await assertion;
+  });
+
+  it("a dropped socket fails in-flight calls instead of leaving them hanging", async () => {
+    const { client, ws } = await openClient();
+    const p = client.call("chat.listSessions", {});
+    ws.close();
+    await expect(p).rejects.toThrow(/closed/);
+    expect(client.isReady()).toBe(false);
+  });
+
+  it("forwards schema-valid event frames to onEvent and drops malformed ones", async () => {
+    const events: unknown[] = [];
+    const { ws } = await openClient({ onEvent: (e) => events.push(e) });
+    const ev = { type: "event", event: "chat.sessions", data: { sessions: [] } };
+    ws.receive(ev);
+    ws.receive({ type: "event", event: "chat.bogus", data: {} });
+    ws.receive({ type: "event", event: "chat.sessions" });
+    expect(events).toEqual([ev]);
+  });
+
+  it("still answers the server's tool calls while its own calls are pending", async () => {
+    const dispatcher = new Dispatcher();
+    dispatcher.register("tabs.list", async () => [{ tabId: 1 }]);
+    const { client, ws } = await openClient({}, dispatcher);
+    const mine = client.call("chat.listSessions", {});
+    // Server → extension request reusing a numeric id; must not touch our call.
+    ws.receive({ jsonrpc: "2.0", id: 1, method: "tabs.list", params: {} });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ws.sentFrames().at(-1)).toEqual({ jsonrpc: "2.0", id: 1, result: [{ tabId: 1 }] });
+    const req = ws.sentFrames()[1];
+    ws.receive({ jsonrpc: "2.0", id: req.id, result: { sessions: [] } });
+    await expect(mine).resolves.toEqual({ sessions: [] });
+  });
+
+  it("stop() rejects pending calls (pairing change)", async () => {
+    const { client } = await openClient();
+    const p = client.call("chat.listSessions", {});
+    client.stop();
+    await expect(p).rejects.toThrow(/reset/);
+  });
+
+  it("ignores responses for unknown ids", async () => {
+    const { client, ws } = await openClient();
+    const p = client.call("chat.listSessions", {});
+    ws.receive({ jsonrpc: "2.0", id: "x999", result: "stray" });
+    const req = ws.sentFrames()[1];
+    ws.receive({ jsonrpc: "2.0", id: req.id, result: "mine" });
+    await expect(p).resolves.toBe("mine");
   });
 });

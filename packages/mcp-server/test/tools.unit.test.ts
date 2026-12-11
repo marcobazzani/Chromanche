@@ -753,3 +753,78 @@ describe("page_batch handler", () => {
     expect(img.mimeType).toBe("image/jpeg");
   });
 });
+
+describe("side-panel chat tools", () => {
+  const fakeChat = () => {
+    const calls: Array<{ method: string; args: unknown[] }> = [];
+    const chat = {
+      sessionId: "mcp-self",
+      setClientInfo: vi.fn(),
+      listSessions: vi.fn((opts: unknown) => {
+        calls.push({ method: "listSessions", args: [opts] });
+        return [{ sessionId: "mcp-self", title: "Claude Code · x", kind: "mcp", state: "idle", connectedAt: 1, lastActivityAt: 1, queuedCount: 0, messageCount: 0, isSelf: true }];
+      }),
+      wait: vi.fn(async (req: unknown, signal?: AbortSignal) => {
+        calls.push({ method: "wait", args: [req, signal] });
+        return { ok: true, sessionId: "mcp-self", timedOut: false, messages: [], lastSeq: 0 };
+      }),
+      reply: vi.fn((req: unknown) => {
+        calls.push({ method: "reply", args: [req] });
+        return { ok: true, sessionId: "mcp-self", messageId: "msg-1", seq: 2, queuedUserCount: 0 };
+      }),
+      disconnect: vi.fn(),
+    };
+    return { chat, calls };
+  };
+
+  it("chat_list_sessions returns the hub's sessions and defaults includeDisconnected=false", async () => {
+    const { bridge } = fakeBridge();
+    const { chat, calls } = fakeChat();
+    const tools = buildTools(bridge, { chat: chat as any });
+    const r = await tools.chat_list_sessions.handler({});
+    expect(calls).toEqual([{ method: "listSessions", args: [{ includeDisconnected: false }] }]);
+    expect(JSON.parse((r.content[0] as any).text).sessions[0].isSelf).toBe(true);
+  });
+
+  it("chat_wait applies the default 50s timeout and passes the MCP cancellation signal through", async () => {
+    const { bridge } = fakeBridge();
+    const { chat, calls } = fakeChat();
+    const tools = buildTools(bridge, { chat: chat as any });
+    const ac = new AbortController();
+    await tools.chat_wait.handler({ sessionId: "next_unclaimed" }, { signal: ac.signal });
+    expect(calls[0]).toEqual({ method: "wait", args: [{ sessionId: "next_unclaimed", timeoutMs: 50_000 }, ac.signal] });
+    await expect(tools.chat_wait.handler({ timeoutMs: 999_999 })).rejects.toThrow();
+  });
+
+  it("chat_reply defaults done=true and rejects empty text", async () => {
+    const { bridge } = fakeBridge();
+    const { chat, calls } = fakeChat();
+    const tools = buildTools(bridge, { chat: chat as any });
+    const r = await tools.chat_reply.handler({ text: "All done" });
+    expect(calls[0]).toEqual({ method: "reply", args: [{ text: "All done", done: true }] });
+    expect(JSON.parse((r.content[0] as any).text)).toMatchObject({ ok: true, seq: 2 });
+    await expect(tools.chat_reply.handler({ text: "" })).rejects.toThrow();
+  });
+
+  it("chat tools work while no Chrome extension is connected and never touch the bridge", async () => {
+    const { bridge, calls } = fakeBridge();
+    (bridge as any).isConnected = () => false;
+    const { chat } = fakeChat();
+    const tools = buildTools(bridge, { chat: chat as any });
+    await tools.chat_list_sessions.handler({});
+    await tools.chat_wait.handler({ timeoutMs: 0 });
+    await tools.chat_reply.handler({ text: "hi" });
+    expect(calls).toEqual([]);
+  });
+
+  it("chat tools fail clearly when the connection has no chat handle", async () => {
+    const { bridge } = fakeBridge();
+    const tools = buildTools(bridge);
+    await expect(tools.chat_wait.handler({})).rejects.toThrow(/chat is not available/);
+  });
+
+  it("chat tools can't be batched (a 50s wait inside page_batch would stall the batch)", () => {
+    expect(() => PageBatchParamsSchema.parse({ steps: [{ tool: "chat_wait", args: {} }] })).toThrow();
+    expect(() => PageBatchParamsSchema.parse({ steps: [{ tool: "chat_reply", args: { text: "x" } }] })).toThrow();
+  });
+});

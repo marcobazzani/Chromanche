@@ -7,6 +7,8 @@ export default defineConfig({
   build: {
     outDir: "dist",
     emptyOutDir: true,
+    // Chrome supports <link rel="modulepreload"> natively; skip Vite's fetch()-based polyfill.
+    modulePreload: { polyfill: false },
     rollupOptions: {
       output: {
         entryFileNames: "assets/[name]-[hash].js",

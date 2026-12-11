@@ -15,7 +15,8 @@
     "storage",
     "alarms",
     "identity",
-    "downloads"
+    "downloads",
+    "sidePanel"
   ],
   "host_permissions": [
     "<all_urls>"
@@ -25,8 +26,11 @@
     "type": "module"
   },
   "action": {
-    "default_popup": "src/popup/index.html",
+    "default_title": "Open Chromanche",
     "default_icon": "icons/icon-128.png"
+  },
+  "side_panel": {
+    "default_path": "src/sidepanel/index.html"
   },
   "icons": {
     "128": "icons/icon-128.png"

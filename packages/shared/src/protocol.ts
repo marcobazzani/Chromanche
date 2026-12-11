@@ -15,7 +15,14 @@ export type ClientHello = z.infer<typeof ClientHelloSchema>;
 export const ProxyHelloSchema = z.object({
   type: z.literal("mcp-proxy-hello"),
   token: z.string().min(8),
+  /** Stable per-process session identifier preserved across leader failover. */
+  sessionId: z.string().min(1).optional(),
+  /** Working directory of the MCP server process. */
+  cwd: z.string().optional(),
+  /** OS process ID of the MCP server process. */
+  pid: z.number().int().positive().optional(),
 }).strict();
+export type ProxyHello = z.infer<typeof ProxyHelloSchema>;
 
 /** Proxy → hub: forwarded MCP request (JSON-RPC body from Claude Code's stdio). */
 export const ProxyRequestFrameSchema = z.object({
@@ -863,6 +870,220 @@ export const NetworkGetRequestResultSchema = z.object({
   base64Encoded: z.boolean(),
   truncated: z.boolean(),
 }).strict();
+
+/* ---------- Side-panel chat & connected sessions ---------- */
+
+/**
+ * The hub (leader MCP server) keeps one chat session per connected MCP client
+ * session ("mcp"), plus chats the user starts from the side panel with "+ New"
+ * ("browser") that any agent can attach to. Transcripts live in the hub's
+ * memory only.
+ */
+export const ChatSessionKindSchema = z.enum(["mcp", "browser"]);
+export type ChatSessionKind = z.infer<typeof ChatSessionKindSchema>;
+
+/**
+ *  - idle:              agent connected, not listening (messages queue up)
+ *  - listening:         agent is blocked in chat_wait — messages reach it at once
+ *  - busy:              agent took messages and hasn't finished its turn
+ *  - waiting_for_agent: a "+ New" chat no agent has attached to yet
+ *  - disconnected:      the MCP client session went away (transcript kept for a while)
+ */
+export const ChatSessionStateSchema = z.enum([
+  "idle",
+  "listening",
+  "busy",
+  "waiting_for_agent",
+  "disconnected",
+]);
+export type ChatSessionState = z.infer<typeof ChatSessionStateSchema>;
+
+export const ChatSessionInfoSchema = z.object({
+  sessionId: z.string().min(1),
+  title: z.string().min(1),
+  kind: ChatSessionKindSchema,
+  state: ChatSessionStateSchema,
+  /** MCP clientInfo of the agent (for "browser" chats: the attached agent's). */
+  clientName: z.string().optional(),
+  clientVersion: z.string().optional(),
+  cwd: z.string().optional(),
+  pid: z.number().int().positive().optional(),
+  connectedAt: z.number(),
+  lastActivityAt: z.number(),
+  /** User messages the agent hasn't picked up yet. */
+  queuedCount: z.number().int().min(0),
+  messageCount: z.number().int().min(0),
+}).strict();
+export type ChatSessionInfo = z.infer<typeof ChatSessionInfoSchema>;
+
+export const ChatAgentSessionInfoSchema = ChatSessionInfoSchema.extend({
+  /** The session chat_wait / chat_reply use when the caller omits sessionId. */
+  isSelf: z.boolean(),
+}).strict();
+export type ChatAgentSessionInfo = z.infer<typeof ChatAgentSessionInfoSchema>;
+
+export const ChatMessageRoleSchema = z.enum(["user", "assistant", "system"]);
+export type ChatMessageRole = z.infer<typeof ChatMessageRoleSchema>;
+
+export const ChatMessageStatusSchema = z.enum(["queued", "delivered"]);
+export type ChatMessageStatus = z.infer<typeof ChatMessageStatusSchema>;
+
+export const ChatMessageSchema = z.object({
+  messageId: z.string().min(1),
+  sessionId: z.string().min(1),
+  /** Monotonic per session, across all roles. */
+  seq: z.number().int().positive(),
+  role: ChatMessageRoleSchema,
+  text: z.string(),
+  createdAt: z.number(),
+  /** User messages only: queued until an agent's chat_wait picks them up. */
+  status: ChatMessageStatusSchema.optional(),
+  /** Assistant messages only: a progress update (chat_reply done=false). */
+  interim: z.boolean().optional(),
+}).strict();
+export type ChatMessage = z.infer<typeof ChatMessageSchema>;
+
+/* MCP chat tools (agent ↔ hub). */
+export const ChatListSessionsParamsSchema = z.object({
+  includeDisconnected: z.boolean().default(false),
+}).strict();
+export const ChatListSessionsResultSchema = z.object({
+  sessions: z.array(ChatAgentSessionInfoSchema),
+}).strict();
+
+/** chat_wait sessionId that attaches to the oldest "+ New" chat no agent has claimed (waiting for one if needed). */
+export const CHAT_NEXT_UNCLAIMED = "next_unclaimed";
+
+export const ChatWaitParamsSchema = z.object({
+  /**
+   * Session to listen on. Omit to listen on the caller's current session (its
+   * own, unless it attached to a "+ New" chat). Pass a "+ New" chat's
+   * sessionId, or "next_unclaimed", to attach to a chat the user started from
+   * the side panel.
+   */
+  sessionId: z.string().min(1).optional(),
+  /**
+   * Return every user message with seq > afterSeq, even ones already handed
+   * out (use the previous result's lastSeq). Omit to get only messages no
+   * chat_wait has picked up yet.
+   */
+  afterSeq: z.number().int().min(0).optional(),
+  /**
+   * Max wait in ms before returning {timedOut: true, messages: []}. Defaults
+   * to 50s, below the 60s tool-call timeout common in MCP clients. 0 polls
+   * without blocking.
+   */
+  timeoutMs: z.number().int().min(0).max(300_000).default(50_000),
+}).strict();
+export const ChatWaitResultSchema = z.object({
+  ok: z.literal(true),
+  /** The session waited on ("next_unclaimed" when no "+ New" chat appeared in time). */
+  sessionId: z.string().min(1),
+  timedOut: z.boolean(),
+  messages: z.array(ChatMessageSchema),
+  /** Latest seq in the session — pass it as afterSeq to resume exactly from here. */
+  lastSeq: z.number().int().min(0),
+}).strict();
+
+export const ChatReplyParamsSchema = z.object({
+  text: z.string().min(1).max(100_000),
+  /** Target session; omit to reply on the caller's current session. */
+  sessionId: z.string().min(1).optional(),
+  /**
+   * true (default) marks the turn finished (session returns to idle, ready for
+   * the next chat_wait). false sends an interim progress update while working.
+   */
+  done: z.boolean().default(true),
+}).strict();
+export const ChatReplyResultSchema = z.object({
+  ok: z.literal(true),
+  sessionId: z.string().min(1),
+  messageId: z.string().min(1),
+  seq: z.number().int().positive(),
+  queuedUserCount: z.number().int().min(0),
+}).strict();
+
+/*
+ * Extension → hub requests (the reverse direction of METHODS): the side panel
+ * asks the service worker, which sends them as JSON-RPC requests over the
+ * same authenticated WebSocket. The hub pushes changes back as
+ * {type: "event"} frames (ServerEventSchema).
+ */
+export const HubChatListSessionsParamsSchema = z.object({
+  includeDisconnected: z.boolean().default(false),
+}).strict();
+export const HubChatListSessionsResultSchema = z.object({
+  sessions: z.array(ChatSessionInfoSchema),
+}).strict();
+
+export const HubChatCreateSessionParamsSchema = z.object({
+  title: z.string().min(1).max(120).optional(),
+}).strict();
+export const HubChatCreateSessionResultSchema = z.object({
+  session: ChatSessionInfoSchema,
+}).strict();
+
+export const HubChatDeleteSessionParamsSchema = z.object({
+  sessionId: z.string().min(1),
+}).strict();
+export const HubChatDeleteSessionResultSchema = z.object({
+  ok: z.literal(true),
+}).strict();
+
+export const HubChatGetMessagesParamsSchema = z.object({
+  sessionId: z.string().min(1),
+  afterSeq: z.number().int().min(0).optional(),
+  limit: z.number().int().positive().max(500).default(200),
+}).strict();
+export const HubChatGetMessagesResultSchema = z.object({
+  session: ChatSessionInfoSchema,
+  messages: z.array(ChatMessageSchema),
+}).strict();
+
+export const HubChatSendMessageParamsSchema = z.object({
+  sessionId: z.string().min(1),
+  text: z.string().min(1).max(100_000),
+}).strict();
+export const HubChatSendMessageResultSchema = z.object({
+  session: ChatSessionInfoSchema,
+  message: ChatMessageSchema,
+}).strict();
+
+/** Every method the hub (leader MCP server) implements for connected extensions. */
+export const HUB_METHODS = {
+  "chat.listSessions":  { params: HubChatListSessionsParamsSchema,  result: HubChatListSessionsResultSchema },
+  "chat.createSession": { params: HubChatCreateSessionParamsSchema, result: HubChatCreateSessionResultSchema },
+  "chat.deleteSession": { params: HubChatDeleteSessionParamsSchema, result: HubChatDeleteSessionResultSchema },
+  "chat.getMessages":   { params: HubChatGetMessagesParamsSchema,   result: HubChatGetMessagesResultSchema },
+  "chat.sendMessage":   { params: HubChatSendMessageParamsSchema,   result: HubChatSendMessageResultSchema },
+} as const;
+export type HubMethodName = keyof typeof HUB_METHODS;
+export type HubMethodParams<M extends HubMethodName> = z.input<(typeof HUB_METHODS)[M]["params"]>;
+export type HubMethodResult<M extends HubMethodName> = z.output<(typeof HUB_METHODS)[M]["result"]>;
+
+export const ChatSessionsEventSchema = z.object({
+  type: z.literal("event"),
+  event: z.literal("chat.sessions"),
+  data: z.object({
+    sessions: z.array(ChatSessionInfoSchema),
+  }).strict(),
+}).strict();
+
+export const ChatMessageEventSchema = z.object({
+  type: z.literal("event"),
+  event: z.literal("chat.message"),
+  data: z.object({
+    session: ChatSessionInfoSchema,
+    message: ChatMessageSchema,
+  }).strict(),
+}).strict();
+
+export const ServerEventSchema = z.discriminatedUnion("event", [
+  ChatSessionsEventSchema,
+  ChatMessageEventSchema,
+]);
+export type ServerEvent = z.infer<typeof ServerEventSchema>;
+export type ServerEventName = ServerEvent["event"];
 
 /** Every method the extension must implement. */
 export const METHODS = {

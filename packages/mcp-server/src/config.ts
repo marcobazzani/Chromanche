@@ -10,8 +10,8 @@ import { WSL_PORT, ensureWslToken, isWsl, wslPairingHelp } from "./wsl.js";
  *                 computes the same values on its side)
  *   - "explicit": CHROMANCHE_TOKEN set in the environment
  *   - "wsl":      running under WSL: fixed port + random token, pasted into the
- *                 extension popup once (WSL and Chrome often disagree on the
- *                 timezone, so derived values wouldn't match)
+ *                 extension's pairing settings once (WSL and Chrome often
+ *                 disagree on the timezone, so derived values wouldn't match)
  */
 export type PairingMode = "derived" | "explicit" | "wsl";
 
@@ -59,7 +59,7 @@ function writeTokenFile(tokenFile: string, token: string): void {
  * port and a persisted random token instead. Env vars override both.
  *
  * ~/.chromanche/token always holds the token in use, so operators can inspect
- * it (and, under WSL, copy it into the extension popup).
+ * it (and, under WSL, copy it into the extension's pairing settings).
  */
 export async function loadConfig(): Promise<Config> {
   const timeoutMs = parsePositiveMs(process.env.CHROMANCHE_TIMEOUT_MS, 20000);

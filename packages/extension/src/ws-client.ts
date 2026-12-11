@@ -1,20 +1,51 @@
 import type { Dispatcher } from "./dispatcher.js";
-import { RpcRequestSchema } from "@chromanche/shared";
+import {
+  RpcRequestSchema,
+  RpcResponseSchema,
+  ServerEventSchema,
+  type RpcResponse,
+  type ServerEvent,
+} from "@chromanche/shared";
 
 export function nextBackoffMs(attempt: number): number {
   return Math.min(500 * 2 ** attempt, 30_000);
 }
+
+export type WsStatus = "connecting" | "open" | "authed" | "closed" | "badToken";
 
 export interface WsClientOptions {
   url: string | (() => Promise<string>);
   getToken: () => Promise<string | null>;
   /** Optional — returns the profile tag + human label to send in the hello frame. */
   getIdentity?: () => Promise<{ profile: string; label: string } | null>;
-  onStatus: (status: "connecting" | "open" | "authed" | "closed" | "badToken") => void;
+  onStatus: (status: WsStatus) => void;
+  /** Event frames the server pushes (side-panel chat updates). */
+  onEvent?: (event: ServerEvent) => void;
+  /** How long call() waits for the server's answer. Default 15s. */
+  callTimeoutMs?: number;
+}
+
+/** Error from a call() to the server, with the JSON-RPC error code when there is one. */
+export class ServerCallError extends Error {
+  constructor(message: string, public readonly code?: number) {
+    super(message);
+  }
+}
+
+interface PendingCall {
+  ws: WebSocket;
+  resolve: (v: unknown) => void;
+  reject: (e: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
 }
 
 /**
  * Single-connection WebSocket client with reconnect.
+ *
+ * Both directions share the socket: the server sends JSON-RPC requests (tool
+ * calls) that the dispatcher answers, and call() sends requests to the server
+ * (the side panel's chat methods) whose responses come back on the same
+ * socket. The server also pushes {type: "event"} frames.
  *
  * Invariant: at most ONE connection attempt / reconnect loop is alive. The
  * service worker calls start() several times during startup (module load,
@@ -24,15 +55,19 @@ export interface WsClientOptions {
  * in-flight tool calls with "extension disconnected".
  */
 export class WsClient {
-  private ws?: WebSocket;
+  private ws?: WebSocket | undefined;
   private attempt = 0;
   private closedByUs = false;
-  private reconnectTimer?: ReturnType<typeof setTimeout>;
+  private reconnectTimer?: ReturnType<typeof setTimeout> | undefined;
   private pendingIdentity: { profile: string; label: string } | null = null;
   /** Bumped by every connect()/stop(); an in-flight connect() whose generation is stale aborts. */
   private generation = 0;
   /** True while connect() is between its first await and creating the socket. */
   private connecting = false;
+  /** The hello went out on the current socket. */
+  private authed = false;
+  private calls = new Map<string, PendingCall>();
+  private callSeq = 0;
 
   constructor(private opts: WsClientOptions, private dispatcher: Dispatcher) {}
 
@@ -54,6 +89,36 @@ export class WsClient {
     }
   }
 
+  /** True once the hello went out on an open socket (calls can be sent). */
+  isReady(): boolean {
+    return this.authed && !!this.ws && this.ws.readyState === WebSocket.OPEN;
+  }
+
+  /** Send a JSON-RPC request to the server and wait for its answer. */
+  call<T = unknown>(method: string, params: unknown, timeoutMs = this.opts.callTimeoutMs ?? 15_000): Promise<T> {
+    const ws = this.ws;
+    if (!ws || !this.isReady()) {
+      return Promise.reject(new ServerCallError("not connected to the Chromanche MCP server"));
+    }
+    const id = `x${++this.callSeq}`;
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.calls.delete(id);
+        reject(new ServerCallError(
+          `the Chromanche MCP server did not answer ${method} within ${Math.round(timeoutMs / 1000)}s — it may be an older version without side-panel chat`,
+        ));
+      }, timeoutMs);
+      this.calls.set(id, { ws, resolve: resolve as (v: unknown) => void, reject, timer });
+      try {
+        ws.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }));
+      } catch {
+        clearTimeout(timer);
+        this.calls.delete(id);
+        reject(new ServerCallError("not connected to the Chromanche MCP server"));
+      }
+    });
+  }
+
   stop() {
     this.closedByUs = true;
     this.clearReconnectTimer();
@@ -65,6 +130,8 @@ export class WsClient {
     // reconnect loop).
     const ws = this.ws;
     this.ws = undefined;
+    this.authed = false;
+    if (ws) this.failCalls(ws, "connection to the Chromanche MCP server was reset");
     try { ws?.close(); } catch { /* ignore */ }
   }
 
@@ -86,6 +153,24 @@ export class WsClient {
       this.reconnectTimer = undefined;
       void this.connect();
     }, delay);
+  }
+
+  private failCalls(ws: WebSocket, reason: string) {
+    for (const [id, c] of this.calls) {
+      if (c.ws !== ws) continue;
+      clearTimeout(c.timer);
+      this.calls.delete(id);
+      c.reject(new ServerCallError(reason));
+    }
+  }
+
+  private settleCall(resp: RpcResponse) {
+    const c = this.calls.get(String(resp.id));
+    if (!c) return; // unknown or timed-out id → drop
+    clearTimeout(c.timer);
+    this.calls.delete(String(resp.id));
+    if (resp.error) c.reject(new ServerCallError(resp.error.message, resp.error.code));
+    else c.resolve(resp.result);
   }
 
   private async connect() {
@@ -110,6 +195,8 @@ export class WsClient {
       if (this.ws) {
         const stale = this.ws;
         this.ws = undefined;
+        this.authed = false;
+        this.failCalls(stale, "connection to the Chromanche MCP server was reset");
         try { stale.close(); } catch { /* ignore */ }
       }
       this.opts.onStatus("connecting");
@@ -142,6 +229,7 @@ export class WsClient {
         // racing close → let the close handler drive reconnect
         return;
       }
+      this.authed = true;
       this.opts.onStatus("authed");
       this.attempt = 0;
     });
@@ -149,17 +237,35 @@ export class WsClient {
       if (this.ws !== ws) return;
       let parsed: unknown;
       try { parsed = JSON.parse(ev.data as string); } catch { return; }
-      const req = RpcRequestSchema.safeParse(parsed);
-      if (!req.success) return;
-      const resp = await this.dispatcher.handle(req.data);
-      if (ws.readyState === WebSocket.OPEN) {
-        try { ws.send(JSON.stringify(resp)); } catch { /* ignore */ }
+      if (typeof parsed !== "object" || parsed === null) return;
+      // Server push (side-panel chat updates).
+      if ((parsed as { type?: unknown }).type === "event") {
+        const event = ServerEventSchema.safeParse(parsed);
+        if (event.success) {
+          try { this.opts.onEvent?.(event.data); } catch { /* a listener bug must not kill the socket */ }
+        }
+        return;
       }
+      // A request from the server: a tool call for the dispatcher.
+      if ("method" in parsed) {
+        const req = RpcRequestSchema.safeParse(parsed);
+        if (!req.success) return;
+        const resp = await this.dispatcher.handle(req.data);
+        if (ws.readyState === WebSocket.OPEN) {
+          try { ws.send(JSON.stringify(resp)); } catch { /* ignore */ }
+        }
+        return;
+      }
+      // Otherwise: the answer to one of our call()s.
+      const resp = RpcResponseSchema.safeParse(parsed);
+      if (resp.success) this.settleCall(resp.data);
     });
     ws.addEventListener("close", (ev) => {
       // Only the active socket's close drives reconnect.
       if (this.ws !== ws) return;
       this.ws = undefined;
+      this.authed = false;
+      this.failCalls(ws, "connection to the Chromanche MCP server closed");
       this.opts.onStatus(ev.code === 4003 ? "badToken" : "closed");
       if (this.closedByUs) return;
       this.scheduleReconnect();

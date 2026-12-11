@@ -41,6 +41,30 @@ import {
   NetworkReadParamsSchema,
   NetworkReadResultSchema,
   NetworkGetRequestParamsSchema,
+  ProxyHelloSchema,
+  ChatSessionInfoSchema,
+  ChatAgentSessionInfoSchema,
+  ChatMessageSchema,
+  ChatListSessionsParamsSchema,
+  ChatListSessionsResultSchema,
+  ChatWaitParamsSchema,
+  ChatWaitResultSchema,
+  ChatReplyParamsSchema,
+  ChatReplyResultSchema,
+  HubChatListSessionsParamsSchema,
+  HubChatListSessionsResultSchema,
+  HubChatCreateSessionParamsSchema,
+  HubChatCreateSessionResultSchema,
+  HubChatDeleteSessionParamsSchema,
+  HubChatDeleteSessionResultSchema,
+  HubChatGetMessagesParamsSchema,
+  HubChatGetMessagesResultSchema,
+  HubChatSendMessageParamsSchema,
+  HubChatSendMessageResultSchema,
+  ServerEventSchema,
+  HUB_METHODS,
+  METHODS,
+  CHAT_NEXT_UNCLAIMED,
 } from "../src/protocol.js";
 
 describe("protocol round-trip", () => {
@@ -659,5 +683,215 @@ describe("protocol round-trip", () => {
       activeExpanded: "true", popups: [{ role: "menu", items: 3 }],
     };
     expect(PageFocusStateResultSchema.parse(state)).toEqual(state);
+  });
+
+  // --- side-panel chat & session wire schemas ---
+  it("proxy hello accepts legacy minimal payload and optional session metadata", () => {
+    const minimal = { type: "mcp-proxy-hello" as const, token: "tokentoken" };
+    expect(ProxyHelloSchema.parse(JSON.parse(JSON.stringify(ProxyHelloSchema.parse(minimal))))).toEqual(minimal);
+
+    const rich = {
+      type: "mcp-proxy-hello" as const,
+      token: "tokentoken",
+      sessionId: "ses-123",
+      cwd: "/Users/me/project",
+      pid: 4242,
+    };
+    expect(ProxyHelloSchema.parse(JSON.parse(JSON.stringify(ProxyHelloSchema.parse(rich))))).toEqual(rich);
+    expect(() => ProxyHelloSchema.parse({ ...minimal, extra: 1 })).toThrow();
+  });
+
+  it("chat session info and agent session info round-trip cleanly", () => {
+    const session = {
+      sessionId: "ses-1",
+      title: "claude-code · project",
+      kind: "mcp" as const,
+      state: "listening" as const,
+      clientName: "claude-code",
+      clientVersion: "1.0.0",
+      cwd: "/Users/me/project",
+      pid: 1234,
+      connectedAt: 1000,
+      lastActivityAt: 2000,
+      queuedCount: 0,
+      messageCount: 3,
+    };
+    expect(ChatSessionInfoSchema.parse(JSON.parse(JSON.stringify(ChatSessionInfoSchema.parse(session))))).toEqual(session);
+
+    const agentView = { ...session, isSelf: true };
+    expect(ChatAgentSessionInfoSchema.parse(JSON.parse(JSON.stringify(ChatAgentSessionInfoSchema.parse(agentView))))).toEqual(agentView);
+    expect(() => ChatSessionInfoSchema.parse({ ...session, state: "bogus" })).toThrow();
+  });
+
+  it("chat message schema round-trips user and interim assistant messages", () => {
+    const userMsg = {
+      messageId: "msg-1",
+      sessionId: "ses-1",
+      seq: 1,
+      role: "user" as const,
+      text: "Summarize the open tabs",
+      createdAt: 1500,
+      status: "queued" as const,
+    };
+    expect(ChatMessageSchema.parse(JSON.parse(JSON.stringify(ChatMessageSchema.parse(userMsg))))).toEqual(userMsg);
+
+    const interimReply = {
+      messageId: "msg-2",
+      sessionId: "ses-1",
+      seq: 2,
+      role: "assistant" as const,
+      text: "Checking tabs...",
+      createdAt: 1600,
+      interim: true,
+    };
+    expect(ChatMessageSchema.parse(JSON.parse(JSON.stringify(ChatMessageSchema.parse(interimReply))))).toEqual(interimReply);
+  });
+
+  it("MCP chat tool schemas round-trip with expected defaults and bounds", () => {
+    const listP = ChatListSessionsParamsSchema.parse({});
+    expect(listP.includeDisconnected).toBe(false);
+    expect(ChatListSessionsParamsSchema.parse(JSON.parse(JSON.stringify(listP)))).toEqual(listP);
+
+    const listR = {
+      sessions: [{
+        sessionId: "ses-1",
+        title: "opencode · app",
+        kind: "mcp" as const,
+        state: "idle" as const,
+        connectedAt: 100,
+        lastActivityAt: 200,
+        queuedCount: 1,
+        messageCount: 1,
+        isSelf: true,
+      }],
+    };
+    expect(ChatListSessionsResultSchema.parse(JSON.parse(JSON.stringify(ChatListSessionsResultSchema.parse(listR))))).toEqual(listR);
+
+    const waitP = ChatWaitParamsSchema.parse({});
+    expect(waitP.timeoutMs).toBe(50_000);
+    expect(ChatWaitParamsSchema.parse({ timeoutMs: 0, sessionId: "next_unclaimed", afterSeq: 4 })).toEqual({
+      timeoutMs: 0,
+      sessionId: "next_unclaimed",
+      afterSeq: 4,
+    });
+    expect(() => ChatWaitParamsSchema.parse({ timeoutMs: 500_000 })).toThrow();
+
+    const waitR = {
+      ok: true as const,
+      sessionId: "ses-1",
+      timedOut: false,
+      messages: [{
+        messageId: "m1",
+        sessionId: "ses-1",
+        seq: 1,
+        role: "user" as const,
+        text: "hello",
+        createdAt: 10,
+        status: "delivered" as const,
+      }],
+      lastSeq: 1,
+    };
+    expect(ChatWaitResultSchema.parse(JSON.parse(JSON.stringify(ChatWaitResultSchema.parse(waitR))))).toEqual(waitR);
+
+    const replyP = ChatReplyParamsSchema.parse({ text: "Done!" });
+    expect(replyP.done).toBe(true);
+    expect(() => ChatReplyParamsSchema.parse({ text: "" })).toThrow();
+    expect(() => ChatReplyParamsSchema.parse({ text: "x".repeat(100_001) })).toThrow();
+    expect(ChatWaitParamsSchema.parse({ sessionId: CHAT_NEXT_UNCLAIMED }).sessionId).toBe("next_unclaimed");
+
+    const replyR = {
+      ok: true as const,
+      sessionId: "ses-1",
+      messageId: "m2",
+      seq: 2,
+      queuedUserCount: 0,
+    };
+    expect(ChatReplyResultSchema.parse(JSON.parse(JSON.stringify(ChatReplyResultSchema.parse(replyR))))).toEqual(replyR);
+  });
+
+  it("hub chat RPC and ServerEvent schemas round-trip cleanly", () => {
+    const baseSession = {
+      sessionId: "ses-new",
+      title: "New session",
+      kind: "browser" as const,
+      state: "waiting_for_agent" as const,
+      connectedAt: 10,
+      lastActivityAt: 10,
+      queuedCount: 0,
+      messageCount: 0,
+    };
+    expect(HubChatListSessionsParamsSchema.parse({}).includeDisconnected).toBe(false);
+    expect(
+      HubChatListSessionsResultSchema.parse(
+        JSON.parse(JSON.stringify(HubChatListSessionsResultSchema.parse({ sessions: [baseSession] }))),
+      ),
+    ).toEqual({ sessions: [baseSession] });
+
+    expect(HubChatCreateSessionParamsSchema.parse({ title: "Bug triage" })).toEqual({ title: "Bug triage" });
+    expect(
+      HubChatCreateSessionResultSchema.parse(
+        JSON.parse(JSON.stringify(HubChatCreateSessionResultSchema.parse({ session: baseSession }))),
+      ),
+    ).toEqual({ session: baseSession });
+
+    expect(HubChatDeleteSessionParamsSchema.parse({ sessionId: "ses-new" })).toEqual({ sessionId: "ses-new" });
+    expect(HubChatDeleteSessionResultSchema.parse({ ok: true })).toEqual({ ok: true });
+
+    const getMsgP = HubChatGetMessagesParamsSchema.parse({ sessionId: "ses-new" });
+    expect(getMsgP.limit).toBe(200);
+
+    const msg = {
+      messageId: "m1",
+      sessionId: "ses-new",
+      seq: 1,
+      role: "user" as const,
+      text: "Check tab",
+      createdAt: 20,
+      status: "queued" as const,
+    };
+    expect(
+      HubChatGetMessagesResultSchema.parse(
+        JSON.parse(JSON.stringify(HubChatGetMessagesResultSchema.parse({ session: baseSession, messages: [msg] }))),
+      ),
+    ).toEqual({ session: baseSession, messages: [msg] });
+
+    expect(HubChatSendMessageParamsSchema.parse({ sessionId: "ses-new", text: "Check tab" })).toEqual({
+      sessionId: "ses-new",
+      text: "Check tab",
+    });
+    expect(() => HubChatSendMessageParamsSchema.parse({ sessionId: "ses-new", text: "" })).toThrow();
+    expect(
+      HubChatSendMessageResultSchema.parse(
+        JSON.parse(JSON.stringify(HubChatSendMessageResultSchema.parse({ session: baseSession, message: msg }))),
+      ),
+    ).toEqual({ session: baseSession, message: msg });
+
+    const evSessions = {
+      type: "event" as const,
+      event: "chat.sessions" as const,
+      data: { sessions: [baseSession] },
+    };
+    expect(ServerEventSchema.parse(JSON.parse(JSON.stringify(ServerEventSchema.parse(evSessions))))).toEqual(evSessions);
+
+    const evMessage = {
+      type: "event" as const,
+      event: "chat.message" as const,
+      data: { session: baseSession, message: msg },
+    };
+    expect(ServerEventSchema.parse(JSON.parse(JSON.stringify(ServerEventSchema.parse(evMessage))))).toEqual(evMessage);
+    expect(() => ServerEventSchema.parse({ type: "event", event: "chat.bogus", data: {} })).toThrow();
+  });
+
+  it("HUB_METHODS lists exactly the chat methods, and none collide with extension METHODS", () => {
+    expect(Object.keys(HUB_METHODS).sort()).toEqual([
+      "chat.createSession",
+      "chat.deleteSession",
+      "chat.getMessages",
+      "chat.listSessions",
+      "chat.sendMessage",
+    ]);
+    for (const name of Object.keys(HUB_METHODS)) {
+      expect(Object.keys(METHODS)).not.toContain(name);
+    }
   });
 });
