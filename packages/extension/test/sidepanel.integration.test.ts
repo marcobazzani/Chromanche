@@ -147,11 +147,14 @@ describeE2E("side panel: chat with OpenCode sessions in real Chromium", () => {
       popup: chrome.runtime.getManifest().action?.default_popup,
       behavior: await chrome.sidePanel.getPanelBehavior(),
       hasPermission: await chrome.permissions.contains({ permissions: ["sidePanel"] }),
+      permissions: chrome.runtime.getManifest().permissions,
     }));
     expect(info.sidePanelPath).toBe("src/sidepanel/index.html");
     expect(info.popup).toBeUndefined();
     expect(info.behavior.openPanelOnActionClick).toBe(true);
     expect(info.hasPermission).toBe(true);
+    // Exactly what the Chrome Web Store listing justifies (store/listing.md, PRIVACY.md): update those with this.
+    expect(info.permissions).toEqual(["tabs", "tabGroups", "scripting", "debugger", "storage", "alarms", "downloads", "sidePanel"]);
   }, 20_000);
 
   it("lists this folder's OpenCode sessions, and Claude Code as a browser-only agent", async () => {
