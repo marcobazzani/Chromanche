@@ -11,7 +11,7 @@
 #
 # Channels (single install — dev replaces stable, same dir, same MCP name):
 #   stable (default) — latest GitHub release
-#   dev              — latest CI-built dev-latest artifact from main
+#   dev              — latest CI-built dev-latest artifact (last push to main or develop)
 #
 # Or directly:
 #   CHROMANCHE_CHANNEL=dev bash scripts/install.sh

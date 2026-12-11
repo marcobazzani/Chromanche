@@ -1,7 +1,7 @@
 name: CI
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
 
 jobs:
@@ -31,7 +31,9 @@ jobs:
       - run: pnpm -r test:integration
 
   dev-assets:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # The rolling dev channel (scripts/install-dev.sh) follows pushes to main
+    # and develop, whichever came last.
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')
     needs: test
     runs-on: ubuntu-latest
     permissions:
