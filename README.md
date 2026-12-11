@@ -10,7 +10,7 @@ Lets any MCP-capable coding agent drive your real, logged-in Chrome through a lo
 
 ## What you get
 
-MCP tools exposed over stdio, relayed to the extension over a localhost WebSocket. Current set (v0.14.0, 31 tools):
+MCP tools exposed over stdio, relayed to the extension over a localhost WebSocket. Current set (v0.15.0, 31 tools):
 
 - **Tabs:** `tabs_list`, `tabs_create`, `tabs_close`, `tabs_activate`
 - **Navigation & read:** `page_navigate`, `page_snapshot` (uid-annotated a11y tree / text / dom, optional bounds; `since:"last"` returns only changed lines since the tab's previous snapshot — a token/speed saver on heavy pages), `page_screenshot` (captures the named tab, even in the background; scaled to fit vision models, and the pixel positions you read off it go straight to `page_click_xy`; optional `clip` to zoom into a region)
@@ -72,4 +72,4 @@ curl -fsSL https://raw.githubusercontent.com/marcobazzani/Chromanche/main/script
 
 - Side-panel chat works with OpenCode 2.x sessions only; other MCP clients appear there as browser-only. Permission prompts OpenCode raises while working from a panel message still have to be answered in OpenCode (the panel shows that it's waiting).
 - The overlay cannot inject into `chrome://` pages, the Chrome Web Store, or sites with particularly aggressive CSP — the tab group badge and an orange toolbar dot still appear, but the border does not.
-- Developer-mode extension install only (no Chrome Web Store listing yet — manifest and privacy policy are ready).
+- The Chrome Web Store listing is in review; until it's live, load the extension unpacked as the installer explains.
