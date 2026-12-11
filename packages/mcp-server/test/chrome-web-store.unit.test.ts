@@ -181,6 +181,15 @@ describe("publishing a release", () => {
     expect(other.publish).not.toHaveBeenCalled();
   });
 
+  it("explains an item the store is still reviewing (fetchStatus doesn't always show it)", async () => {
+    const store = fakeStore([status()]);
+    store.upload.mockRejectedValue(new Error("Chrome Web Store upload failed (HTTP 400): You may not edit or publish an item that is in review."));
+    await expect(publishRelease({ store, zipPath, version: "0.15.1", log: () => {} })).rejects.toThrow(
+      /^the store is still reviewing a submission of this item, so it can't take 0\.15\.1 yet; nothing was uploaded\. Re-run this job once the review is over/,
+    );
+    expect(store.publish).not.toHaveBeenCalled();
+  });
+
   it("skips what the store already has, refuses what it can't take, and a dry run changes nothing", async () => {
     const already = fakeStore([status({ submittedItemRevisionStatus: revision("PENDING_REVIEW", "0.15.0") })]);
     await expect(publishRelease({ store: already, zipPath, version: "0.15.0", log: () => {} })).resolves.toMatchObject({ action: "skipped" });

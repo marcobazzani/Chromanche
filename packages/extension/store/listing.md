@@ -78,7 +78,8 @@ Chromanche lets the user's own AI agent (an MCP client running on their computer
 | `sidePanel` | The toolbar icon opens the Chromanche side panel: connection status, settings, and chat with the user's OpenCode sessions. |
 | Host permission `<all_urls>` | The agent works on whichever website the user asks it to (typically their own logged-in web apps), so the sites can't be known in advance. Scripts are injected and the debugger attached only in tabs the agent is asked to act on, never automatically. |
 
-**Remote code:** Yes, I am using remote code.
+**Remote code** (the dashboard didn't ask in Dec 2026; kept in case it does
+again): Yes, I am using remote code.
 
 ```
 All of the extension's own code is in the package; it never downloads or runs code in its own context. One developer tool, page_eval_js, lets the user's local AI agent evaluate a JavaScript expression in a web page it was asked to work on, through the Chrome DevTools Protocol (chrome.debugger, Runtime.evaluate), like typing it into the DevTools console. The expression comes from the user's own MCP client over an authenticated loopback connection (127.0.0.1), never from a remote server, and runs only in that page, not in the extension.
@@ -96,6 +97,14 @@ local server — see `PRIVACY.md`.
 - I do not use or transfer user data to determine creditworthiness or for lending purposes
 
 **Privacy policy URL:** https://github.com/marcobazzani/Chromanche/blob/main/packages/extension/PRIVACY.md
+
+## Test instructions tab
+
+No credentials. Additional instructions (500 characters max):
+
+```
+Chromanche is driven by its local MCP server; without it the side panel shows "Not connected" (expected). To test on macOS/Linux: run curl -fsSL https://raw.githubusercontent.com/marcobazzani/Chromanche/main/scripts/install.sh | bash, then ask an MCP client it registered (OpenCode, Claude Code): "open https://example.com in a new tab and tell me the title". The tab joins the orange Agent group with an amber border. Docs: github.com/marcobazzani/Chromanche
+```
 
 ## Distribution tab
 

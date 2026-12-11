@@ -111,6 +111,7 @@ describe("chrome-web-store.mjs publish (against a fake Chrome Web Store API)", (
   let requests: Recorded[];
   let status: Record<string, unknown>;
   let failStatusWith: { code: number; message: string } | undefined;
+  let inReview: boolean;
 
   beforeAll(async () => {
     server = createServer(async (req: IncomingMessage, res) => {
@@ -134,7 +135,10 @@ describe("chrome-web-store.mjs publish (against a fake Chrome Web Store API)", (
         if (failStatusWith) return send(failStatusWith.code, { error: failStatusWith });
         return send(200, { name: item, itemId: ITEM, ...status });
       }
-      if (req.method === "POST" && path === `/upload/v2/${item}:upload`) return send(200, { name: item, itemId: ITEM, crxVersion: "1.2.3", uploadState: "SUCCEEDED" });
+      if (req.method === "POST" && path === `/upload/v2/${item}:upload`) {
+        if (inReview) return send(400, { error: { code: 400, message: "You may not edit or publish an item that is in review.", status: "INVALID_ARGUMENT" } });
+        return send(200, { name: item, itemId: ITEM, crxVersion: "1.2.3", uploadState: "SUCCEEDED" });
+      }
       if (req.method === "POST" && path === `/v2/${item}:publish`) return send(200, { name: item, itemId: ITEM, state: "PENDING_REVIEW" });
       return send(404, { error: { code: 404, message: `no route ${req.method} ${path}` } });
     });
@@ -150,6 +154,7 @@ describe("chrome-web-store.mjs publish (against a fake Chrome Web Store API)", (
     requests = [];
     status = { publishedItemRevisionStatus: { state: "PUBLISHED", distributionChannels: [{ crxVersion: "1.2.2", deployPercentage: 100 }] } };
     failStatusWith = undefined;
+    inReview = false;
   });
 
   async function storeZip(): Promise<string> {
@@ -194,6 +199,15 @@ describe("chrome-web-store.mjs publish (against a fake Chrome Web Store API)", (
     requests = [];
     expect((await run(["publish", zip], { ...env(), CWS_PUBLISH_TYPE: "STAGED_PUBLISH" })).code).toBe(0);
     expect(JSON.parse(requests.at(-1)!.body.toString())).toEqual({ publishType: "STAGED_PUBLISH" });
+  });
+
+  it("an item still in review: says so, uploads nothing more, submits nothing", async () => {
+    inReview = true;
+    const r = await run(["publish", await storeZip()], env());
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("the store is still reviewing a submission of this item, so it can't take 1.2.3 yet; nothing was uploaded.");
+    expect(requests.map((q) => q.method)).toEqual(["GET", "POST"]);
+    expect(requests.some((q) => q.path.endsWith(":publish"))).toBe(false);
   });
 
   it("fails with Google's message when access is denied, and never prints the token", async () => {

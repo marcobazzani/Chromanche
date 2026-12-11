@@ -220,7 +220,20 @@ export async function publishRelease({
 
   const bytes = readFileSync(zipPath);
   log(`Uploading ${version} (${bytes.length} bytes)…`);
-  const uploaded = await store.upload(bytes);
+  let uploaded;
+  try {
+    uploaded = await store.upload(bytes);
+  } catch (err) {
+    // fetchStatus doesn't always report a submission made in the dashboard
+    // (the item's first one never shows), so this is where it surfaces.
+    if (/in review/i.test(err.message)) {
+      throw new Error(
+        `the store is still reviewing a submission of this item, so it can't take ${version} yet; nothing was uploaded. ` +
+          "Re-run this job once the review is over (or after cancelling it in the developer dashboard)",
+      );
+    }
+    throw err;
+  }
   let state = uploaded.uploadState;
   for (let i = 0; state === "IN_PROGRESS" && i < pollAttempts; i++) {
     await sleep(pollIntervalMs);

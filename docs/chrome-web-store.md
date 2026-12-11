@@ -32,6 +32,12 @@ Prerelease tags (`v0.16.0-rc.1`) stop at the GitHub release.
      one → it stops and says so (cancel or publish that one in the dashboard,
      then re-run the job);
    - otherwise it uploads the package and submits it for review.
+
+   The status API doesn't report every pending review (a submission made in
+   the dashboard never shows up), so a review in progress can also surface
+   at upload time: the job then fails with "the store is still reviewing a
+   submission of this item", having changed nothing. Re-run it once the
+   review is over.
 3. Watch the review in the [developer dashboard](https://chrome.google.com/webstore/devconsole).
    A rejection email names the policy; fix it, bump the version, tag again.
 
@@ -46,7 +52,10 @@ release tag (the `chrome-web-store` environment only deploys `v*` tags).
 "dry-run" (on by default) only checks access and prints what the store has
 and what would be uploaded.
 
-Locally, with the gcloud account that owns the Google Cloud project:
+Locally, with the gcloud account that owns the Google Cloud project (being
+project owner isn't enough to mint the service account's tokens; grant
+yourself that once with
+`gcloud iam service-accounts add-iam-policy-binding "$(gh variable get GCP_SERVICE_ACCOUNT)" --project chromanche-publishing --role roles/iam.serviceAccountTokenCreator --member user:YOU@gmail.com`):
 
 ```sh
 export CWS_ACCESS_TOKEN=$(gcloud auth print-access-token \
@@ -87,10 +96,12 @@ The `chrome-web-store` job is skipped while `CWS_EXTENSION_ID` is unset.
 
 ## One-time setup (already done; to recreate)
 
-1. **Store item.** The API can't create items: the first version was
-   uploaded in the developer dashboard ("New item"), with the store listing,
-   privacy and distribution tabs filled from
-   `packages/extension/store/listing.md`, and submitted for review there.
+1. **Store item.** The API can't create items: the first version (0.15.0)
+   was uploaded in the developer dashboard ("New item"), with the store
+   listing, privacy, distribution (unlisted) and test-instructions tabs
+   filled from `packages/extension/store/listing.md`, and submitted for
+   review there. The publisher's contact email must be set and verified
+   (publisher settings) before anything can be submitted.
 2. **Google Cloud** (any project; ours is dedicated to this):
 
    ```sh
