@@ -204,14 +204,14 @@ describe("WsClient bidirectional RPC + server events", () => {
   it("call() sends a JSON-RPC request after the hello and resolves with the matching response", async () => {
     const { client, ws } = await openClient();
     expect(client.isReady()).toBe(true);
-    const p = client.call("chat.listSessions", { includeDisconnected: true });
+    const p = client.call("chat.getMessages", { sessionId: "ses_1" });
     const frames = ws.sentFrames();
     expect(frames[0]).toMatchObject({ type: "hello" });
     const req = frames[1];
-    expect(req).toMatchObject({ jsonrpc: "2.0", method: "chat.listSessions", params: { includeDisconnected: true } });
+    expect(req).toMatchObject({ jsonrpc: "2.0", method: "chat.getMessages", params: { sessionId: "ses_1" } });
     expect(typeof req.id).toBe("string");
-    ws.receive({ jsonrpc: "2.0", id: req.id, result: { sessions: [] } });
-    await expect(p).resolves.toEqual({ sessions: [] });
+    ws.receive({ jsonrpc: "2.0", id: req.id, result: { messages: [] } });
+    await expect(p).resolves.toEqual({ messages: [] });
   });
 
   it("concurrent calls resolve independently, out of order", async () => {
@@ -253,10 +253,10 @@ describe("WsClient bidirectional RPC + server events", () => {
   it("forwards schema-valid event frames to onEvent and drops malformed ones", async () => {
     const events: unknown[] = [];
     const { ws } = await openClient({ onEvent: (e) => events.push(e) });
-    const ev = { type: "event", event: "chat.sessions", data: { sessions: [] } };
+    const ev = { type: "event", event: "chat.updated", data: { sessionId: "ses_1" } };
     ws.receive(ev);
     ws.receive({ type: "event", event: "chat.bogus", data: {} });
-    ws.receive({ type: "event", event: "chat.sessions" });
+    ws.receive({ type: "event", event: "chat.updated" });
     expect(events).toEqual([ev]);
   });
 

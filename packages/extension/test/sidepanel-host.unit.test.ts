@@ -37,9 +37,9 @@ function ask(h: SidePanelHost, msg: unknown, sender: chrome.runtime.MessageSende
 describe("SidePanelHost (service worker side of the side panel)", () => {
   it("relays a panel's hub call over the WebSocket and answers asynchronously", async () => {
     const { host: h, call } = host();
-    const { async, response } = await ask(h, { type: HUB_CALL_MESSAGE, method: "chat.listSessions", params: { includeDisconnected: true } }, PANEL_SENDER);
+    const { async, response } = await ask(h, { type: HUB_CALL_MESSAGE, method: "chat.getMessages", params: { sessionId: "ses_1" } }, PANEL_SENDER);
     expect(async).toBe(true);
-    expect(call).toHaveBeenCalledWith("chat.listSessions", { includeDisconnected: true });
+    expect(call).toHaveBeenCalledWith("chat.getMessages", { sessionId: "ses_1" });
     expect(response).toEqual({ ok: true, result: { sessions: [] } });
   });
 
@@ -94,7 +94,7 @@ describe("SidePanelHost (service worker side of the side panel)", () => {
     h.onConnect(p1 as unknown as chrome.runtime.Port);
     h.onConnect(p2 as unknown as chrome.runtime.Port);
     expect(h.panelCount).toBe(2);
-    const event = { type: "event" as const, event: "chat.sessions" as const, data: { sessions: [] } };
+    const event = { type: "event" as const, event: "chat.updated" as const, data: { sessionId: "ses_1" } };
     h.broadcast(event);
     expect(p1.posted).toEqual([{ type: "event", event }]);
     expect(p2.posted).toEqual([{ type: "event", event }]);

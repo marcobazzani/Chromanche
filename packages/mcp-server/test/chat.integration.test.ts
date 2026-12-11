@@ -1,36 +1,31 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
-import { ServerEventSchema, type ServerEvent } from "@chromanche/shared";
+import { ServerEventSchema, type ChatSessionInfo, type ServerEvent } from "@chromanche/shared";
 import { BridgeServer } from "../src/bridge.js";
-import type { ChatHub } from "../src/chat-hub.js";
-import { startHub } from "../src/hub.js";
+import { startHub, type Hub } from "../src/hub.js";
+import { FakeOpenCode } from "./fake-opencode.js";
 
 /**
- * Side-panel chat end-to-end over the real hub wiring (startHub — the same
- * code runLeader uses):
+ * Side-panel chat end-to-end over the real hub wiring (startHub — what
+ * runLeader uses), a fake extension, a fake OpenCode service and two MCP
+ * clients attached as follower proxies:
  *
- *   fake extension ──WS hello──────────┐ chat.* requests / chat.* events
- *                                      ├──▶ BridgeServer ── ChatHub
- *   agent A, agent B ──WS proxy hello──┘     │
- *                                            └─ buildMcpServer per proxy (tools + prompts)
+ *   fake extension ──WS hello── chat.* requests / chat.* events ─┐
+ *   OpenCode agent  ─┐                                           ├─ BridgeServer ── hub ── OpenCode service (HTTP + SSE)
+ *   Claude Code     ─┴─ WS proxy hello ── MCP (browser tools) ───┘
  */
 
 const TOKEN = "chat-test-token";
+const SHOP = "/Users/me/shop";
 
 interface McpPeer {
   rpc<T = any>(method: string, params?: unknown): Promise<T>;
-  notify(method: string, params?: unknown): void;
   callTool<T = any>(name: string, args?: Record<string, unknown>): Promise<T>;
   close(): void;
-  ws: WebSocket;
 }
 
-/** An agent session as a follower proxy sees it: MCP JSON-RPC wrapped in mcp-request frames. */
-async function connectAgent(
-  port: number,
-  identity: { sessionId: string; cwd: string; pid: number },
-  clientName: string,
-): Promise<McpPeer> {
+/** An MCP client session attached the way a follower proxy does (MCP JSON-RPC in mcp-request frames). */
+async function connectAgent(port: number, identity: { sessionId: string; cwd: string; pid: number }, clientName: string): Promise<McpPeer> {
   const ws = new WebSocket(`ws://127.0.0.1:${port}`);
   await new Promise<void>((r) => ws.once("open", () => r()));
   ws.send(JSON.stringify({ type: "mcp-proxy-hello", token: TOKEN, ...identity }));
@@ -46,45 +41,35 @@ async function connectAgent(
     else p.resolve(frame.msg.result);
   });
   const peer: McpPeer = {
-    ws,
     rpc: (method, params = {}) =>
       new Promise((resolve, reject) => {
         const id = nextId++;
         pending.set(id, { resolve, reject });
         ws.send(JSON.stringify({ type: "mcp-request", msg: { jsonrpc: "2.0", id, method, params } }));
       }),
-    notify: (method, params = {}) => {
-      ws.send(JSON.stringify({ type: "mcp-request", msg: { jsonrpc: "2.0", method, params } }));
-    },
     callTool: async (name, args = {}) => {
-      const r = await peer.rpc<{ content: Array<{ type: string; text: string }>; isError?: boolean }>("tools/call", {
-        name,
-        arguments: args,
-      });
+      const r = await peer.rpc<{ content: Array<{ text: string }> }>("tools/call", { name, arguments: args });
       return JSON.parse(r.content[0]!.text);
     },
     close: () => ws.close(),
   };
-  await peer.rpc("initialize", {
-    protocolVersion: "2024-11-05",
-    capabilities: {},
-    clientInfo: { name: clientName, version: "9.9.9" },
-  });
-  peer.notify("notifications/initialized");
+  await peer.rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: clientName, version: "1.0.0" } });
+  ws.send(JSON.stringify({ type: "mcp-request", msg: { jsonrpc: "2.0", method: "notifications/initialized", params: {} } }));
   return peer;
 }
 
 interface FakeExtension {
-  ws: WebSocket;
   events: ServerEvent[];
+  toolCalls: string[];
   call<T = any>(method: string, params?: unknown): Promise<T>;
   close(): void;
 }
 
-/** The Chrome extension's side of the socket: hello, then chat.* requests while collecting pushed events. */
+/** The Chrome extension's side: hello, answers tool calls, makes chat.* calls, collects pushed events. */
 async function connectExtension(bridge: BridgeServer, port: number, profile: string): Promise<FakeExtension> {
   const ws = new WebSocket(`ws://127.0.0.1:${port}`);
   const events: ServerEvent[] = [];
+  const toolCalls: string[] = [];
   const pending = new Map<string, { resolve: (v: any) => void; reject: (e: Error & { code?: number }) => void }>();
   let nextId = 1;
   ws.on("message", (raw) => {
@@ -94,8 +79,9 @@ async function connectExtension(bridge: BridgeServer, port: number, profile: str
       return;
     }
     if (msg.method) {
-      // Tool calls to the extension aren't part of these tests; answer generically.
-      ws.send(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { ok: true } }));
+      toolCalls.push(msg.method);
+      const result = msg.method === "tabs.list" ? [{ tabId: 1, url: "https://shop.example/cart", title: "Cart", active: true }] : { ok: true };
+      ws.send(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }));
       return;
     }
     const p = pending.get(msg.id);
@@ -110,8 +96,8 @@ async function connectExtension(bridge: BridgeServer, port: number, profile: str
     if (!bridge.listProfiles().some((p) => p.tag === profile)) throw new Error("extension not authed yet");
   });
   return {
-    ws,
     events,
+    toolCalls,
     call: (method, params = {}) =>
       new Promise((resolve, reject) => {
         const id = `c${nextId++}`;
@@ -122,194 +108,177 @@ async function connectExtension(bridge: BridgeServer, port: number, profile: str
   };
 }
 
-const lastSessions = (ext: FakeExtension) =>
-  [...ext.events].reverse().find((e): e is Extract<ServerEvent, { event: "chat.sessions" }> => e.event === "chat.sessions")
-    ?.data.sessions ?? [];
+const lastSessions = (ext: FakeExtension): ChatSessionInfo[] =>
+  [...ext.events].reverse().find((e): e is Extract<ServerEvent, { event: "chat.sessions" }> => e.event === "chat.sessions")?.data.sessions ?? [];
 
-describe("side-panel chat end-to-end (hub ↔ fake extension ↔ MCP agents)", () => {
+describe("side-panel chat with OpenCode end-to-end (hub ↔ fake extension ↔ fake OpenCode ↔ agents)", () => {
   let bridge: BridgeServer;
-  let hub: ChatHub;
+  let hub: Hub;
   let port: number;
+  let oc: FakeOpenCode;
   const open: Array<{ close(): void }> = [];
 
   beforeEach(async () => {
+    oc = await FakeOpenCode.start();
     bridge = new BridgeServer({ token: TOKEN, timeoutMs: 2_000 });
     port = await bridge.listen(0);
-    hub = startHub(bridge, { chat: { sweepIntervalMs: 0 } });
+    hub = startHub(bridge, { opencode: { serviceFile: oc.serviceFile }, chat: { refreshDelayMs: 20, updateDelayMs: 20 } });
   });
 
   afterEach(async () => {
     for (const c of open.splice(0)) c.close();
     hub.close();
     await bridge.close();
+    await oc.stop();
   });
 
-  it("lists connected agents by client and folder, chats both ways, and streams updates to the panel", async () => {
+  async function setup() {
     const ext = await connectExtension(bridge, port, "work");
-    open.push(ext);
-    const agent = await connectAgent(port, { sessionId: "mcp-agent-a", cwd: "/Users/me/shop", pid: 4242 }, "claude-code");
-    open.push(agent);
+    const opencodeAgent = await connectAgent(port, { sessionId: "mcp-oc", cwd: SHOP, pid: 11 }, "opencode");
+    const claude = await connectAgent(port, { sessionId: "mcp-claude", cwd: "/Users/me/api", pid: 22 }, "claude-code");
+    open.push(ext, opencodeAgent, claude);
+    return { ext, opencodeAgent, claude };
+  }
 
-    // The panel sees the agent's session, labelled from its MCP clientInfo.
+  it("lists OpenCode sessions from folders where OpenCode runs Chromanche, and other agents as browser-only", async () => {
+    oc.addSession({ id: "ses_cart", title: "Fix the cart page", directory: SHOP, updated: 20 });
+    oc.addSession({ id: "ses_old", title: "Older work", directory: SHOP, updated: 10 });
+    oc.addSession({ id: "ses_elsewhere", title: "Unrelated project", directory: "/Users/me/other", updated: 30 });
+    oc.active.add("ses_cart");
+    const { ext } = await setup();
+
     await vi.waitFor(async () => {
-      const { sessions } = await ext.call("chat.listSessions", {});
-      expect(sessions).toEqual([
-        expect.objectContaining({
-          sessionId: "mcp-agent-a",
-          title: "Claude Code · shop",
-          clientName: "claude-code",
-          cwd: "/Users/me/shop",
-          pid: 4242,
-          state: "idle",
-        }),
+      const r = await ext.call("chat.listSessions", {});
+      expect(r.opencode).toEqual({ state: "ok", directories: [SHOP] });
+      expect(r.sessions.map((s: ChatSessionInfo) => [s.sessionId, s.kind, s.state, s.title])).toEqual([
+        ["ses_cart", "opencode", "busy", "Fix the cart page"],
+        ["ses_old", "opencode", "idle", "Older work"],
+        ["mcp-claude", "agent", "unsupported", "Claude Code · api"],
       ]);
     });
+  });
 
-    // The agent starts listening; the panel is told.
-    const waiting = agent.callTool("chat_wait", { timeoutMs: 5_000 });
-    await vi.waitFor(() => expect(lastSessions(ext).find((s) => s.sessionId === "mcp-agent-a")?.state).toBe("listening"));
+  it("a panel message goes straight into the OpenCode session; the reply streams back and the transcript updates", async () => {
+    oc.addSession({ id: "ses_cart", title: "Fix the cart page", directory: SHOP });
+    oc.onPrompt = (sessionId) => void oc.reply(sessionId, "The cart total is wrong because of rounding.", { tools: ["chromanche_page_snapshot"], chunks: 4 });
+    const { ext } = await setup();
+    await ext.call("chat.listSessions", {}); // the panel opens: the hub starts following OpenCode
+    await vi.waitFor(() => expect(oc.streamCount).toBe(1));
 
-    // The user types in the panel; the agent's chat_wait returns it.
-    const sent = await ext.call("chat.sendMessage", { sessionId: "mcp-agent-a", text: "What's on my screen?" });
-    expect(sent.message).toMatchObject({ role: "user", status: "delivered" });
-    const got = await waiting;
-    expect(got).toMatchObject({ sessionId: "mcp-agent-a", timedOut: false });
-    expect(got.messages.map((m: any) => m.text)).toEqual(["What's on my screen?"]);
+    const sent = await ext.call("chat.sendMessage", { sessionId: "ses_cart", text: "Why is the total wrong?" });
+    expect(sent.messageId).toMatch(/^msg_/);
+    expect(oc.prompts).toEqual([{ sessionId: "ses_cart", text: "Why is the total wrong?" }]);
 
-    // Progress + final answer show up in the panel as pushed events.
-    await agent.callTool("chat_reply", { text: "Looking…", done: false });
-    const reply = await agent.callTool("chat_reply", { text: "A shopping cart with 3 items." });
-    expect(reply).toMatchObject({ ok: true, sessionId: "mcp-agent-a", queuedUserCount: 0 });
+    // Live text, then a refresh signal, then the final transcript.
     await vi.waitFor(() => {
-      const texts = ext.events
-        .filter((e): e is Extract<ServerEvent, { event: "chat.message" }> => e.event === "chat.message")
-        .filter((e) => e.data.message.role === "assistant")
-        .map((e) => [e.data.message.text, e.data.message.interim ?? false]);
-      expect(texts).toEqual([["Looking…", true], ["A shopping cart with 3 items.", false]]);
+      const deltas = ext.events.filter((e): e is Extract<ServerEvent, { event: "chat.delta" }> => e.event === "chat.delta");
+      expect(deltas.map((d) => d.data.delta).join("")).toBe("The cart total is wrong because of rounding.");
     });
+    await vi.waitFor(() => expect(ext.events.some((e) => e.event === "chat.updated" && e.data.sessionId === "ses_cart")).toBe(true));
+    await vi.waitFor(async () => {
+      const { messages } = await ext.call("chat.getMessages", { sessionId: "ses_cart" });
+      expect(messages.map((m: any) => [m.role, m.text, m.activity ?? false, m.streaming ?? false])).toEqual([
+        ["user", "Why is the total wrong?", false, false],
+        ["assistant", "chromanche_page_snapshot", true, false],
+        ["assistant", "The cart total is wrong because of rounding.", false, false],
+      ]);
+    });
+    // The session went busy and back to idle.
+    await vi.waitFor(() => expect(lastSessions(ext).find((s) => s.sessionId === "ses_cart")?.state).toBe("idle"));
+    expect(ext.events.some((e) => e.event === "chat.sessions" && e.data.sessions.some((s) => s.sessionId === "ses_cart" && s.state === "busy"))).toBe(true);
 
-    const { messages } = await ext.call("chat.getMessages", { sessionId: "mcp-agent-a" });
-    expect(messages.map((m: any) => m.role)).toEqual(["user", "assistant", "assistant"]);
+    // A live update asks OpenCode for just the newest messages.
+    const { messages: newest } = await ext.call("chat.getMessages", { sessionId: "ses_cart", limit: 2 });
+    expect(newest.map((m: any) => m.text)).toEqual(["chromanche_page_snapshot", "The cart total is wrong because of rounding."]);
+    expect(oc.messageFetches.at(-1)).toEqual({ sessionId: "ses_cart", limit: 2 });
+    expect(oc.messageFetches.filter((f) => f.limit !== 2).every((f) => f.limit === 80)).toBe(true);
   });
 
-  it("keeps several agents' chats apart", async () => {
-    const ext = await connectExtension(bridge, port, "work");
-    open.push(ext);
-    const a = await connectAgent(port, { sessionId: "mcp-a", cwd: "/w/frontend", pid: 1 }, "claude-code");
-    const b = await connectAgent(port, { sessionId: "mcp-b", cwd: "/w/backend", pid: 2 }, "opencode");
-    open.push(a, b);
+  it("shows when OpenCode waits for a permission answer, and when it's retrying", async () => {
+    oc.addSession({ id: "ses_cart", title: "Cart", directory: SHOP });
+    const { ext } = await setup();
+    await ext.call("chat.listSessions", {});
+    await vi.waitFor(() => expect(oc.streamCount).toBe(1));
+    oc.active.add("ses_cart");
+    oc.emit("permission.asked", { id: "per_1", sessionID: "ses_cart", action: "bash", resources: ["rm -rf build"] });
+    await vi.waitFor(() => expect(lastSessions(ext).find((s) => s.sessionId === "ses_cart")?.state).toBe("waiting"));
+    oc.emit("permission.replied", { sessionID: "ses_cart", requestID: "per_1", reply: "once" });
+    oc.emit("session.status", { sessionID: "ses_cart", status: { type: "retry", attempt: 1, message: "rate limited", next: 0 } });
+    await vi.waitFor(() => expect(lastSessions(ext).find((s) => s.sessionId === "ses_cart")?.state).toBe("retrying"));
+    oc.active.delete("ses_cart");
+    oc.emit("session.execution.succeeded", { sessionID: "ses_cart" });
+    await vi.waitFor(() => expect(lastSessions(ext).find((s) => s.sessionId === "ses_cart")?.state).toBe("idle"));
+  });
 
-    const waitA = a.callTool("chat_wait", { timeoutMs: 5_000 });
-    const waitB = b.callTool("chat_wait", { timeoutMs: 5_000 });
-    await vi.waitFor(() =>
-      expect(lastSessions(ext).filter((s) => s.state === "listening").map((s) => s.sessionId).sort()).toEqual(["mcp-a", "mcp-b"]),
+  it("refuses to chat with non-OpenCode agents, while their browser tools keep working", async () => {
+    const { ext, claude } = await setup();
+    await expect(ext.call("chat.sendMessage", { sessionId: "mcp-claude", text: "hi" })).rejects.toThrow(
+      /Chat works with OpenCode sessions only — Claude Code · api can still drive the browser/,
     );
-    await ext.call("chat.sendMessage", { sessionId: "mcp-b", text: "for backend" });
-    await ext.call("chat.sendMessage", { sessionId: "mcp-a", text: "for frontend" });
-    expect((await waitA).messages.map((m: any) => m.text)).toEqual(["for frontend"]);
-    expect((await waitB).messages.map((m: any) => m.text)).toEqual(["for backend"]);
-
-    const listA = await a.callTool("chat_list_sessions");
-    expect(listA.sessions.map((s: any) => [s.title, s.isSelf])).toEqual([
-      ["Claude Code · frontend", true],
-      ["OpenCode · backend", false],
-    ]);
-    // One agent can't answer into another's session.
-    const denied = await a.rpc("tools/call", { name: "chat_reply", arguments: { sessionId: "mcp-b", text: "hijack" } }).catch((e) => e);
-    expect(String(denied?.message ?? denied)).toMatch(/belongs to another agent/);
+    await expect(ext.call("chat.getMessages", { sessionId: "mcp-claude" })).rejects.toThrow(/OpenCode sessions only/);
+    // The regular harness → browser path is untouched.
+    await expect(claude.callTool("tabs_list")).resolves.toEqual([{ tabId: 1, url: "https://shop.example/cart", title: "Cart", active: true }]);
+    expect(ext.toolCalls).toContain("tabs.list");
+    expect(oc.prompts).toEqual([]);
   });
 
-  it('a chat started with "+ New" in the panel is picked up by an agent waiting on next_unclaimed', async () => {
-    const ext = await connectExtension(bridge, port, "work");
-    open.push(ext);
-    const agent = await connectAgent(port, { sessionId: "mcp-a", cwd: "/w/notes", pid: 3 }, "codex-mcp-client");
-    open.push(agent);
-
-    const waiting = agent.callTool("chat_wait", { sessionId: "next_unclaimed", timeoutMs: 5_000 });
-    const { session } = await ext.call("chat.createSession", {});
-    expect(session).toMatchObject({ kind: "browser", title: "New chat" });
-    await vi.waitFor(() =>
-      expect(lastSessions(ext).find((s) => s.sessionId === session.sessionId)).toMatchObject({ state: "listening", clientName: "codex-mcp-client" }),
-    );
-
-    await ext.call("chat.sendMessage", { sessionId: session.sessionId, text: "Draft a reply to the open email" });
-    const got = await waiting;
-    expect(got.sessionId).toBe(session.sessionId);
-    expect(got.messages.map((m: any) => m.text)).toEqual(["Draft a reply to the open email"]);
-
-    await agent.callTool("chat_reply", { text: "Here's a draft." });
-    const { messages } = await ext.call("chat.getMessages", { sessionId: session.sessionId });
-    expect(messages.map((m: any) => [m.role, m.text])).toEqual([
-      ["system", "Codex · notes joined this chat."],
-      ["user", "Draft a reply to the open email"],
-      ["assistant", "Here's a draft."],
-    ]);
-    // The first message became the chat's title.
-    const { sessions } = await ext.call("chat.listSessions", {});
-    expect(sessions.find((s: any) => s.sessionId === session.sessionId).title).toBe("Draft a reply to the open email");
+  it("only touches sessions in folders where OpenCode runs Chromanche", async () => {
+    oc.addSession({ id: "ses_elsewhere", directory: "/Users/me/other" });
+    const { ext } = await setup();
+    await expect(ext.call("chat.sendMessage", { sessionId: "ses_elsewhere", text: "hi" })).rejects.toThrow(/isn't in a folder/);
+    await expect(ext.call("chat.createSession", { directory: "/Users/me/other" })).rejects.toThrow(/doesn't have Chromanche connected/);
+    expect(oc.prompts).toEqual([]);
+    expect(oc.createdIn).toEqual([]);
   });
 
-  it("shows an agent as disconnected when its MCP session goes away", async () => {
-    const ext = await connectExtension(bridge, port, "work");
-    open.push(ext);
-    const agent = await connectAgent(port, { sessionId: "mcp-a", cwd: "/w/x", pid: 5 }, "claude-code");
-    await vi.waitFor(() => expect(lastSessions(ext).find((s) => s.sessionId === "mcp-a")?.state).toBe("idle"));
-    agent.close();
-    await vi.waitFor(() => expect(lastSessions(ext).find((s) => s.sessionId === "mcp-a")?.state).toBe("disconnected"));
-    const err = await ext.call("chat.sendMessage", { sessionId: "mcp-a", text: "hello?" }).catch((e) => e);
-    expect(err.message).toMatch(/ended/);
-    expect((await ext.call("chat.listSessions", {})).sessions).toEqual([]);
+  it('"+ New" creates a real OpenCode session in that folder, and Stop interrupts a busy one', async () => {
+    const { ext } = await setup();
+    await ext.call("chat.listSessions", {});
+    const { session } = await ext.call("chat.createSession", { directory: SHOP });
+    expect(session).toMatchObject({ kind: "opencode", directory: SHOP, state: "idle", title: "Untitled session" });
+    expect(oc.createdIn).toEqual([SHOP]);
+    await vi.waitFor(() => expect(lastSessions(ext).map((s) => s.sessionId)).toContain(session.sessionId));
+
+    oc.active.add(session.sessionId);
+    await expect(ext.call("chat.stop", { sessionId: session.sessionId })).resolves.toEqual({ stopped: true });
+    expect(oc.interrupts).toEqual([session.sessionId]);
+  });
+
+  it("still lists agents and explains when OpenCode isn't running", async () => {
+    await oc.stop();
+    const { ext } = await setup();
+    const r = await ext.call("chat.listSessions", {});
+    expect(r.opencode).toMatchObject({ state: "unavailable", directories: [SHOP], message: expect.stringMatching(/OpenCode/) });
+    expect(r.sessions.map((s: ChatSessionInfo) => s.sessionId)).toEqual(["mcp-claude"]);
+    oc = await FakeOpenCode.start(); // for afterEach
+  });
+
+  it("agents leaving update the panel's list", async () => {
+    oc.addSession({ id: "ses_cart", title: "Cart", directory: SHOP });
+    const { ext, opencodeAgent, claude } = await setup();
+    await ext.call("chat.listSessions", {});
+    claude.close();
+    await vi.waitFor(() => expect(lastSessions(ext).map((s) => s.sessionId)).toEqual(["ses_cart"]));
+    opencodeAgent.close();
+    await vi.waitFor(() => {
+      const ev = [...ext.events].reverse().find((e) => e.event === "chat.sessions") as Extract<ServerEvent, { event: "chat.sessions" }>;
+      expect(ev.data.sessions).toEqual([]);
+      expect(ev.data.opencode.directories).toEqual([]);
+    });
   });
 
   it("rejects malformed panel requests with JSON-RPC error codes", async () => {
-    const ext = await connectExtension(bridge, port, "work");
-    open.push(ext);
+    const { ext } = await setup();
     await expect(ext.call("chat.sendMessage", { sessionId: "x" })).rejects.toMatchObject({ code: -32602 });
     await expect(ext.call("chat.bogus", {})).rejects.toMatchObject({ code: -32601 });
   });
 
-  it("pushes events to every connected Chrome profile", async () => {
-    const work = await connectExtension(bridge, port, "work");
-    const personal = await connectExtension(bridge, port, "personal");
-    open.push(work, personal);
-    const { session } = await work.call("chat.createSession", { title: "Shared" });
-    await vi.waitFor(() => {
-      expect(lastSessions(work).map((s) => s.sessionId)).toContain(session.sessionId);
-      expect(lastSessions(personal).map((s) => s.sessionId)).toContain(session.sessionId);
-    });
-  });
-
-  it("serves the chat prompt and lists the chat tools", async () => {
-    const agent = await connectAgent(port, { sessionId: "mcp-a", cwd: "/w/x", pid: 6 }, "claude-code");
-    open.push(agent);
-    const init = await agent.rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "claude-code", version: "1" } });
-    expect(init.capabilities).toMatchObject({ tools: {}, prompts: {} });
-
-    const { prompts } = await agent.rpc("prompts/list");
-    expect(prompts.map((p: any) => p.name)).toEqual(["chat"]);
-    const prompt = await agent.rpc("prompts/get", { name: "chat", arguments: { session: "new" } });
-    expect(prompt.messages[0].content.text).toContain('chat_wait with sessionId "next_unclaimed"');
-
-    const { tools } = await agent.rpc("tools/list");
-    const names = tools.map((t: any) => t.name);
-    expect(names).toEqual(expect.arrayContaining(["chat_list_sessions", "chat_wait", "chat_reply"]));
-    // Chat tools are hub-scoped: no `profile` argument.
-    const wait = tools.find((t: any) => t.name === "chat_wait");
-    expect(Object.keys(wait.inputSchema.properties)).toEqual(["sessionId", "afterSeq", "timeoutMs"]);
-  });
-
-  it("a client cancelling chat_wait (notifications/cancelled) releases the wait", async () => {
-    const ext = await connectExtension(bridge, port, "work");
-    open.push(ext);
-    const agent = await connectAgent(port, { sessionId: "mcp-a", cwd: "/w/x", pid: 7 }, "claude-code");
-    open.push(agent);
-    // Raw request so we know its id for the cancellation.
-    agent.ws.send(JSON.stringify({ type: "mcp-request", msg: { jsonrpc: "2.0", id: 777, method: "tools/call", params: { name: "chat_wait", arguments: { timeoutMs: 10_000 } } } }));
-    await vi.waitFor(() => expect(lastSessions(ext).find((s) => s.sessionId === "mcp-a")?.state).toBe("listening"));
-    agent.notify("notifications/cancelled", { requestId: 777, reason: "user pressed Esc" });
-    await vi.waitFor(() => expect(lastSessions(ext).find((s) => s.sessionId === "mcp-a")?.state).toBe("idle"));
-    // The message stays queued for the next chat_wait instead of vanishing into the cancelled one.
-    const sent = await ext.call("chat.sendMessage", { sessionId: "mcp-a", text: "later" });
-    expect(sent.message.status).toBe("queued");
+  it("MCP clients get only the browser tools — no chat tools or prompts", async () => {
+    const { opencodeAgent } = await setup();
+    const { tools } = await opencodeAgent.rpc("tools/list");
+    const names: string[] = tools.map((t: { name: string }) => t.name);
+    expect(names).toContain("tabs_list");
+    expect(names.filter((n) => n.startsWith("chat_"))).toEqual([]);
+    await expect(opencodeAgent.rpc("prompts/list")).rejects.toThrow();
   });
 });

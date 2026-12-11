@@ -1,6 +1,6 @@
 # Chromanche — Chrome Extension
 
-Companion to the Chromanche MCP server. This extension receives tool calls from the local server over a loopback WebSocket and executes them in Chrome (read DOM, click, type, screenshot, etc.). Its side panel lets you chat with the connected MCP client sessions from the browser.
+Companion to the Chromanche MCP server. This extension receives tool calls from the local server over a loopback WebSocket and executes them in Chrome (read DOM, click, type, screenshot, etc.). Its side panel lets you chat with OpenCode sessions from the browser.
 
 **Install (unpacked):**
 

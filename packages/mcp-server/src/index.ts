@@ -1,7 +1,7 @@
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
+import { mintAgentId } from "./agents.js";
 import { BridgeServer } from "./bridge.js";
-import { mintChatId } from "./chat-hub.js";
 import { loadConfig, type Config } from "./config.js";
 import { startHub } from "./hub.js";
 import { runProxy, type ProxyIdentity } from "./proxy.js";
@@ -28,8 +28,8 @@ async function runLeader(
 
   // Host this session's own stdio MCP as usual.
   const inherited = beforeStdio?.() ?? [];
-  const chat = hub.connect(identity);
-  const server = buildMcpServer({ bridge, chat, notConnectedHelp: cfg.pairingHelp });
+  const agent = hub.agents.connect(identity);
+  const server = buildMcpServer({ bridge, agent, notConnectedHelp: cfg.pairingHelp });
   const transport = new StdioServerTransport();
   await server.connect(transport);
   for (const msg of inherited) transport.onmessage?.(msg);
@@ -47,8 +47,8 @@ async function main(): Promise<void> {
   const cfg = await loadConfig();
   const flags = new Set(process.argv.slice(2));
   // Identifies this MCP client session in the side panel — kept when a
-  // follower takes over as leader, so its chat session keeps its id.
-  const identity: ProxyIdentity = { sessionId: mintChatId("mcp"), cwd: process.cwd(), pid: process.pid };
+  // follower takes over as leader.
+  const identity: ProxyIdentity = { sessionId: mintAgentId(), cwd: process.cwd(), pid: process.pid };
 
   // Explicit proxy mode: never bind, just join whoever's the leader.
   if (flags.has("--proxy")) {

@@ -4,11 +4,13 @@ import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import { existsSync } from "node:fs";
 import { randomBytes } from "node:crypto";
+import { FakeOpenCode } from "../../mcp-server/test/fake-opencode.js";
 
 /**
- * Side panel ↔ real MCP server in a real Chromium: the packaged extension,
- * the built MCP server binary (spawned over stdio by the MCP SDK client, which
- * plays the agent), and the side panel page itself.
+ * Side panel ↔ real MCP server in a real Chromium, chatting with an OpenCode
+ * session. The packaged extension, the built MCP server binary (spawned over
+ * stdio by MCP SDK clients — one identifying as OpenCode, one as Claude
+ * Code), and a fake OpenCode service the server finds via XDG_STATE_HOME.
  *
  * Playwright can't click Chrome's side-panel UI, so the panel's page is opened
  * in a tab — same document, same chrome.runtime messaging to the service
@@ -25,7 +27,7 @@ const describeE2E = SHOULD_RUN ? describe : describe.skip;
 
 const PORT = "59351"; // distinct from other e2e tests
 const TOKEN = randomBytes(24).toString("hex");
-const CLIENT_NAME = "chromanche-e2e-agent";
+const HERE_DIR = process.cwd(); // the spawned servers' cwd: where "OpenCode" runs Chromanche
 
 type McpClient = {
   callTool: (req: { name: string; arguments: unknown }, schema?: unknown, opts?: { timeout?: number }) => Promise<{ content: Array<{ text: string }> }>;
@@ -60,11 +62,26 @@ async function waitForAuthed(sw: Worker, timeoutMs = 10_000): Promise<void> {
   throw new Error("extension did not reach status=authed in time");
 }
 
-const tool = async (client: McpClient, name: string, args: Record<string, unknown> = {}) =>
-  JSON.parse((await client.callTool({ name, arguments: args }, undefined, { timeout: 60_000 })).content[0]!.text);
+async function spawnAgent(name: string, xdgState: string): Promise<McpClient> {
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
+  const client = new Client({ name, version: "1.0.0" }, { capabilities: {} });
+  await client.connect(
+    new StdioClientTransport({
+      command: "node",
+      args: [serverEntry],
+      env: { ...process.env, CHROMANCHE_PORT: PORT, CHROMANCHE_TOKEN: TOKEN, XDG_STATE_HOME: xdgState } as Record<string, string>,
+    }),
+  );
+  return client as unknown as McpClient;
+}
 
 async function sessionOptions(page: Page): Promise<string[]> {
   return page.$$eval("#session option", (opts) => opts.map((o) => o.textContent ?? ""));
+}
+
+async function sessionGroups(page: Page): Promise<string[]> {
+  return page.$$eval("#session optgroup", (groups) => groups.map((g) => (g as HTMLOptGroupElement).label));
 }
 
 /**
@@ -83,16 +100,23 @@ async function waitUntil(check: () => Promise<boolean>, what: string, timeout = 
 
 const bannerText = (page: Page) => page.$eval("#banner", (b) => b.textContent ?? "");
 
-describeE2E("side panel: chat with connected MCP sessions in real Chromium", () => {
+describeE2E("side panel: chat with OpenCode sessions in real Chromium", () => {
   let ctx: BrowserContext;
   let sw: Worker;
   let extId: string;
-  let agent: McpClient;
+  let oc: FakeOpenCode;
+  let opencodeAgent: McpClient;
+  let claudeAgent: McpClient;
   let panel: Page;
 
   beforeAll(async () => {
     if (!existsSync(extDir)) throw new Error(`extension not built: ${extDir}`);
     if (!existsSync(serverEntry)) throw new Error(`server not built: ${serverEntry}`);
+
+    oc = await FakeOpenCode.start();
+    oc.addSession({ id: "ses_older", title: "Earlier work", directory: HERE_DIR, updated: Date.now() - 60_000 });
+    oc.addSession({ id: "ses_cart", title: "Fix the cart page", directory: HERE_DIR, updated: Date.now() });
+    oc.addSession({ id: "ses_elsewhere", title: "Unrelated folder", directory: "/somewhere/else" });
 
     ctx = await chromium.launchPersistentContext("", {
       headless: false,
@@ -102,26 +126,19 @@ describeE2E("side panel: chat with connected MCP sessions in real Chromium", () 
     extId = new URL(sw.url()).host;
     await setExtensionStorage(sw, { token: TOKEN, port: Number(PORT) });
 
-    const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
-    const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
-    const client = new Client({ name: CLIENT_NAME, version: "1.0.0" }, { capabilities: {} });
-    await client.connect(
-      new StdioClientTransport({
-        command: "node",
-        args: [serverEntry],
-        env: { ...process.env, CHROMANCHE_PORT: PORT, CHROMANCHE_TOKEN: TOKEN },
-      }),
-    );
-    agent = client as unknown as McpClient;
+    opencodeAgent = await spawnAgent("opencode", oc.stateDir); // leader
     await waitForAuthed(sw);
+    claudeAgent = await spawnAgent("claude-code", oc.stateDir); // follower proxy
 
     panel = await ctx.newPage();
     await panel.goto(`chrome-extension://${extId}/src/sidepanel/index.html`);
   }, 60_000);
 
   afterAll(async () => {
-    await agent?.close().catch(() => {});
+    await claudeAgent?.close().catch(() => {});
+    await opencodeAgent?.close().catch(() => {});
     await ctx?.close().catch(() => {});
+    await oc?.stop().catch(() => {});
   });
 
   it("the toolbar icon opens the side panel (manifest + panel behaviour), with no popup left", async () => {
@@ -137,68 +154,95 @@ describeE2E("side panel: chat with connected MCP sessions in real Chromium", () 
     expect(info.hasPermission).toBe(true);
   }, 20_000);
 
-  it("lists the connected agent session, labelled by its MCP client", async () => {
+  it("lists this folder's OpenCode sessions, and Claude Code as a browser-only agent", async () => {
     await panel.waitForSelector('#conn[data-status="authed"]', { timeout: 10_000 });
-    await waitUntil(
-      async () => (await sessionOptions(panel)).some((o) => o.startsWith(`${CLIENT_NAME} · `)),
-      "the agent's session in the picker",
-    );
+    await waitUntil(async () => (await sessionOptions(panel)).some((o) => o.startsWith("Claude Code · ")), "both agents in the picker");
+    const folder = HERE_DIR.split("/").pop();
+    expect(await sessionGroups(panel)).toEqual([`OpenCode · ${folder}`, "Other agents (browser only)"]);
     const options = await sessionOptions(panel);
-    expect(options.some((o) => o.startsWith(`${CLIENT_NAME} · `) && o.includes("not listening"))).toBe(true);
-    // Not listening yet: the banner explains how to start the chat loop.
-    await expect(bannerText(panel)).resolves.toContain("/mcp__chromanche__chat");
-    // Settings and error toast stay out of the way until needed (really hidden, not just [hidden]).
+    expect(options).toEqual([
+      "Fix the cart page — idle",
+      "Earlier work — idle",
+      `Claude Code · ${folder} — browser only`,
+    ]);
+    // The most recent OpenCode session is selected; settings and toast stay out of the way.
+    expect(await panel.$eval("#session", (s) => (s as HTMLSelectElement).value)).toBe("ses_cart");
     expect(await panel.isVisible("#settings")).toBe(false);
     expect(await panel.isVisible("#toast")).toBe(false);
-    expect(await panel.isVisible("#banner")).toBe(true);
+    expect(await panel.isEnabled("#input")).toBe(true);
   }, 20_000);
 
-  it("a message typed in the panel reaches chat_wait, and chat_reply shows up in the panel", async () => {
-    const waiting = tool(agent, "chat_wait", { timeoutMs: 30_000 });
-    await waitUntil(
-      async () => (await sessionOptions(panel)).some((o) => / — listening/.test(o)),
-      "the session to show as listening",
-    );
-    await panel.fill("#input", "What tabs do I have open?");
+  it("a message typed in the panel goes into the OpenCode session, and the reply streams back", async () => {
+    oc.onPrompt = (sessionId) =>
+      void oc.reply(sessionId, "You have **2** items; the total is off by `€0.01` (rounding).", {
+        tools: ["chromanche_page_snapshot"],
+        chunks: 5,
+        delayMs: 60,
+      });
+    await panel.fill("#input", "Why is the cart total wrong?");
     await panel.press("#input", "Enter");
 
-    const got = await waiting;
-    expect(got.timedOut).toBe(false);
-    expect(got.messages.map((m: { text: string }) => m.text)).toEqual(["What tabs do I have open?"]);
-    await panel.waitForSelector('.msg-user .meta:has-text("delivered")', { timeout: 10_000 });
+    await waitUntil(async () => oc.prompts.length === 1, "the prompt to reach OpenCode");
+    expect(oc.prompts).toEqual([{ sessionId: "ses_cart", text: "Why is the cart total wrong?" }]);
+    await panel.waitForSelector('.msg-user .bubble:has-text("Why is the cart total wrong?")', { timeout: 10_000 });
+    // While the agent works the banner offers Stop.
+    await waitUntil(async () => (await bannerText(panel)).includes("OpenCode is working"), "the working banner");
 
-    await tool(agent, "chat_reply", { text: "Checking…", done: false });
-    await tool(agent, "chat_reply", { text: "You have **2** tabs open: `example.com` and this panel." });
-    await panel.waitForSelector(".msg-assistant:not(.interim) .bubble strong", { timeout: 10_000 });
-    const reply = await panel.$eval(".msg-assistant:not(.interim) .bubble", (b) => ({
+    await panel.waitForSelector(".msg-assistant:not(.activity):not(.streaming) .bubble strong", { timeout: 15_000 });
+    const reply = await panel.$eval(".msg-assistant:not(.activity) .bubble", (b) => ({
       text: b.textContent,
       strong: b.querySelector("strong")?.textContent,
       code: b.querySelector("code")?.textContent,
     }));
-    expect(reply).toEqual({ text: "You have 2 tabs open: example.com and this panel.", strong: "2", code: "example.com" });
-    await expect(panel.$$eval(".msg-assistant.interim", (els) => els.length)).resolves.toBe(1);
+    expect(reply).toEqual({ text: "You have 2 items; the total is off by €0.01 (rounding).", strong: "2", code: "€0.01" });
+    await expect(panel.textContent(".msg.activity")).resolves.toBe("⚙ chromanche_page_snapshot");
+    await waitUntil(async () => !(await panel.isVisible("#banner")), "the working banner to go away");
+    // Selecting the session loaded its whole window; live updates fetched only the newest messages.
+    const limits = oc.messageFetches.filter((f) => f.sessionId === "ses_cart").map((f) => f.limit);
+    expect(limits[0]).toBe(80);
+    expect(limits).toContain(12);
   }, 60_000);
 
-  it('"+ New" starts a chat an agent joins with sessionId "next_unclaimed"', async () => {
+  it("Stop interrupts a busy OpenCode session", async () => {
+    const before = oc.messageFetches.length;
+    oc.onPrompt = (sessionId) => void oc.reply(sessionId, "This takes a while to write out completely.", { chunks: 20, delayMs: 400 });
+    await panel.fill("#input", "Write something long");
+    await panel.press("#input", "Enter");
+    await panel.waitForSelector('#banner button[data-action="stop"]', { timeout: 10_000 });
+    await panel.click('#banner button[data-action="stop"]');
+    await waitUntil(async () => oc.interrupts.includes("ses_cart"), "the interrupt to reach OpenCode");
+    // With the transcript already on screen, every live update is a small fetch merged into it.
+    const fetched = () => oc.messageFetches.slice(before).filter((f) => f.sessionId === "ses_cart").map((f) => f.limit);
+    await waitUntil(async () => fetched().length > 0, "a live transcript update");
+    expect(fetched().every((l) => l === 12)).toBe(true);
+    await panel.waitForSelector('.msg-user .bubble:has-text("Write something long")', { timeout: 10_000 });
+    expect(await panel.$$eval(".msg-user", (els) => els.length)).toBe(2);
+  }, 30_000);
+
+  it("other agents can't be chatted with, but keep driving the browser", async () => {
+    const claudeId = await panel.$eval("#session", (s) =>
+      Array.from((s as HTMLSelectElement).options).find((o) => o.textContent?.startsWith("Claude Code"))!.value,
+    );
+    await panel.selectOption("#session", claudeId);
+    await waitUntil(async () => (await bannerText(panel)).includes("Chat works with OpenCode sessions only"), "the OpenCode-only notice");
+    expect(await panel.isEnabled("#input")).toBe(false);
+    await expect(panel.getAttribute("#input", "placeholder")).resolves.toBe("Chat works with OpenCode sessions only");
+
+    const tabs = JSON.parse((await claudeAgent.callTool({ name: "tabs_list", arguments: {} })).content[0]!.text);
+    expect(tabs.some((t: { url: string }) => t.url.startsWith(`chrome-extension://${extId}/`))).toBe(true);
+  }, 30_000);
+
+  it('"+ New" starts a real OpenCode session in this folder', async () => {
     await panel.click("#new-chat");
-    await waitUntil(async () => (await bannerText(panel)).includes("No agent has joined"), "the + New banner");
-    await expect(bannerText(panel)).resolves.toContain("/mcp__chromanche__chat new");
-
-    // Queue a message before any agent has joined.
-    await panel.fill("#input", "Summarize this page");
-    await panel.click("#send");
-    await panel.waitForSelector('.msg-user .meta:has-text("queued")', { timeout: 10_000 });
-
-    const got = await tool(agent, "chat_wait", { sessionId: "next_unclaimed", timeoutMs: 10_000 });
-    expect(got.sessionId).toMatch(/^web-/);
-    expect(got.messages.map((m: { text: string }) => m.text)).toEqual(["Summarize this page"]);
-    await tool(agent, "chat_reply", { text: "It's the Chromanche side panel." });
-
-    await panel.waitForSelector('.msg-assistant .bubble:has-text("It\'s the Chromanche side panel.")', { timeout: 10_000 });
-    await expect(panel.textContent(".msg-system")).resolves.toMatch(new RegExp(`${CLIENT_NAME} · .* joined this chat\\.`));
-    // The chat took its title from the first message.
-    expect((await sessionOptions(panel)).some((o) => o.startsWith("Summarize this page —"))).toBe(true);
-  }, 60_000);
+    await waitUntil(async () => oc.createdIn.length === 1, "the session to be created");
+    expect(oc.createdIn).toEqual([HERE_DIR]);
+    await waitUntil(
+      async () => (await panel.$eval("#session", (s) => (s as HTMLSelectElement).selectedOptions[0]?.textContent ?? "")).startsWith("Untitled session"),
+      "the new session to be selected",
+    );
+    await expect(panel.textContent("#messages .empty")).resolves.toMatch(/^No messages yet/);
+    expect(await panel.isEnabled("#input")).toBe(true);
+  }, 30_000);
 
   it("pages the extension drives can't post into the chat (only extension pages are trusted)", async () => {
     const page = await ctx.newPage();
@@ -210,11 +254,12 @@ describeE2E("side panel: chat with connected MCP sessions in real Chromium", () 
     const result = await sw.evaluate(async (id) => {
       const [r] = await chrome.scripting.executeScript({
         target: { tabId: id },
-        func: () => chrome.runtime.sendMessage({ type: "chromanche/hub-call", method: "chat.listSessions", params: {} }),
+        func: () => chrome.runtime.sendMessage({ type: "chromanche/hub-call", method: "chat.sendMessage", params: { sessionId: "ses_cart", text: "pwned" } }),
       });
       return r?.result as { ok: boolean; error?: string };
     }, tabId);
     expect(result).toMatchObject({ ok: false, error: expect.stringMatching(/forbidden/) });
+    expect(oc.prompts.map((p) => p.text)).not.toContain("pwned");
     await page.close();
   }, 30_000);
 

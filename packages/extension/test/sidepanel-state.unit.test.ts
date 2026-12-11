@@ -1,192 +1,219 @@
 import { describe, expect, it } from "vitest";
-import type { ChatMessage, ChatSessionInfo } from "@chromanche/shared";
+import type { ChatMessage, ChatSessionInfo, OpenCodeStatus } from "@chromanche/shared";
 import {
   bannerFor,
   canSend,
-  chatCommands,
   connectionLabel,
+  groupSessions,
   initialPanelState,
+  mergeTranscript,
   pickDefaultSession,
   reduce,
   sessionOptionLabel,
   toConnStatus,
-  upsertMessages,
+  visibleMessages,
   type PanelState,
 } from "../src/sidepanel/state.js";
 
-function session(over: Partial<ChatSessionInfo> & { sessionId: string }): ChatSessionInfo {
-  return {
-    title: "Claude Code · shop",
-    kind: "mcp",
-    state: "idle",
-    connectedAt: 1,
-    lastActivityAt: 1,
-    queuedCount: 0,
-    messageCount: 0,
-    ...over,
-  };
+const OK: OpenCodeStatus = { state: "ok", directories: ["/w/shop"] };
+
+function oc(over: Partial<ChatSessionInfo> & { sessionId: string }): ChatSessionInfo {
+  return { kind: "opencode", title: "Fix the cart", state: "idle", clientName: "opencode", directory: "/w/shop", updatedAt: 1, ...over };
+}
+function agent(over: Partial<ChatSessionInfo> & { sessionId: string }): ChatSessionInfo {
+  return { kind: "agent", title: "Claude Code · api", state: "unsupported", clientName: "claude-code", directory: "/w/api", updatedAt: 1, ...over };
+}
+function msg(over: Partial<ChatMessage> & { messageId: string }): ChatMessage {
+  return { sessionId: "ses_a", role: "user", text: "hi", createdAt: 1, ...over };
 }
 
-function msg(over: Partial<ChatMessage> & { messageId: string; seq: number }): ChatMessage {
-  return { sessionId: "mcp-a", role: "user", text: "hi", createdAt: 1, ...over };
-}
-
-const authed = (over: Partial<PanelState> = {}): PanelState => ({ ...initialPanelState, connection: "authed", ...over });
+const authed = (sessions: ChatSessionInfo[] = [], opencode: OpenCodeStatus = OK, preferredId?: string): PanelState =>
+  reduce({ ...initialPanelState, connection: "authed" }, { type: "sessions", sessions, opencode, preferredId: preferredId ?? null });
 
 describe("side panel reducer", () => {
-  it("selects the listening session by default, else the most recently active live one", () => {
-    const a = session({ sessionId: "a", lastActivityAt: 10 });
-    const b = session({ sessionId: "b", lastActivityAt: 20 });
-    const c = session({ sessionId: "c", state: "listening", lastActivityAt: 5 });
-    const ended = session({ sessionId: "z", state: "disconnected", lastActivityAt: 99 });
-    expect(pickDefaultSession([a, b, ended])).toBe("b");
-    expect(pickDefaultSession([a, b, c])).toBe("c");
+  it("defaults to a busy OpenCode session, else the most recently active one — never an agent first", () => {
+    const a = oc({ sessionId: "a", updatedAt: 10 });
+    const b = oc({ sessionId: "b", updatedAt: 20 });
+    const busy = oc({ sessionId: "c", state: "busy", updatedAt: 5 });
+    const other = agent({ sessionId: "mcp-1", updatedAt: 99 });
+    expect(pickDefaultSession([other, a, b])).toBe("b");
+    expect(pickDefaultSession([a, b, busy])).toBe("c");
     expect(pickDefaultSession([a, b], "a")).toBe("a");
     expect(pickDefaultSession([a, b], "gone")).toBe("b");
-    expect(pickDefaultSession([ended])).toBe("z");
+    expect(pickDefaultSession([other])).toBe("mcp-1");
     expect(pickDefaultSession([])).toBeNull();
   });
 
-  it("keeps the selection across session updates and honours the remembered one on first load", () => {
-    const a = session({ sessionId: "a" });
-    const b = session({ sessionId: "b", lastActivityAt: 50 });
-    let s = reduce(authed(), { type: "sessions", sessions: [a, b], preferredId: "a" });
+  it("keeps the selection across list updates and forgets data of sessions that left", () => {
+    const a = oc({ sessionId: "a" });
+    const b = oc({ sessionId: "b", updatedAt: 50 });
+    let s = authed([a, b], OK, "a");
     expect(s.selectedId).toBe("a");
-    s = reduce(s, { type: "sessions", sessions: [a, { ...b, state: "listening" }] });
+    s = reduce(s, { type: "messages", sessionId: "a", messages: [msg({ messageId: "m1", sessionId: "a" })] });
+    s = reduce(s, { type: "sessions", sessions: [a, { ...b, state: "busy" }], opencode: OK });
     expect(s.selectedId).toBe("a");
-  });
-
-  it("falls back to another session when the selected one disappears, and forgets its messages", () => {
-    const a = session({ sessionId: "a" });
-    const b = session({ sessionId: "b" });
-    let s = reduce(authed(), { type: "sessions", sessions: [a, b], preferredId: "a" });
-    s = reduce(s, { type: "messages", sessionId: "a", messages: [msg({ messageId: "m1", seq: 1, sessionId: "a" })] });
-    s = reduce(s, { type: "sessions", sessions: [b] });
+    s = reduce(s, { type: "sessions", sessions: [b], opencode: OK });
     expect(s.selectedId).toBe("b");
     expect(s.messages.a).toBeUndefined();
   });
 
-  it("upserts messages by id (queued → delivered) and keeps them ordered by seq", () => {
-    const queued = msg({ messageId: "m1", seq: 1, status: "queued" });
-    const reply = msg({ messageId: "m2", seq: 2, role: "assistant", text: "hello" });
-    const merged = upsertMessages([reply], [queued]);
-    expect(merged.map((m) => m.messageId)).toEqual(["m1", "m2"]);
-    const delivered = upsertMessages(merged, [{ ...queued, status: "delivered" }]);
-    expect(delivered).toHaveLength(2);
-    expect(delivered[0]!.status).toBe("delivered");
+  it("streams deltas into a reply the transcript doesn't have yet, then lets the transcript take over", () => {
+    let s = authed([oc({ sessionId: "ses_a" })], OK, "ses_a");
+    s = reduce(s, { type: "messages", sessionId: "ses_a", messages: [msg({ messageId: "u1", text: "why?" })] });
+    s = reduce(s, { type: "delta", sessionId: "ses_a", messageId: "r1", ordinal: 0, delta: "Because ", at: 5 });
+    s = reduce(s, { type: "delta", sessionId: "ses_a", messageId: "r1", ordinal: 0, delta: "rounding.", at: 6 });
+    expect(visibleMessages(s, "ses_a").map((m) => [m.messageId, m.text, m.streaming ?? false])).toEqual([
+      ["u1", "why?", false],
+      ["r1", "Because rounding.", true],
+    ]);
+    // A refresh mid-stream shows less text than we've streamed: keep the streamed text.
+    s = reduce(s, { type: "messages", sessionId: "ses_a", messages: [msg({ messageId: "u1", text: "why?" }), msg({ messageId: "r1", role: "assistant", text: "Because", streaming: true, createdAt: 5 })] });
+    expect(visibleMessages(s, "ses_a")[1]!.text).toBe("Because rounding.");
+    // The finished transcript wins and the live buffer is dropped.
+    s = reduce(s, { type: "messages", sessionId: "ses_a", messages: [msg({ messageId: "u1", text: "why?" }), msg({ messageId: "r1", role: "assistant", text: "Because of rounding.", createdAt: 5 })] });
+    expect(s.live.r1).toBeUndefined();
+    expect(visibleMessages(s, "ses_a")[1]).toMatchObject({ text: "Because of rounding." });
   });
 
-  it("a pushed message updates its session and counts unseen replies in other sessions", () => {
-    const a = session({ sessionId: "a" });
-    const b = session({ sessionId: "b" });
-    let s = reduce(authed(), { type: "sessions", sessions: [a, b], preferredId: "a" });
-    const replyB = msg({ messageId: "r1", seq: 2, sessionId: "b", role: "assistant", text: "done" });
-    s = reduce(s, { type: "message", session: { ...b, state: "idle", messageCount: 2 }, message: replyB });
-    expect(s.unseen.b).toBe(1);
-    expect(s.sessions.find((x) => x.sessionId === "b")!.messageCount).toBe(2);
-    // The same message again (e.g. after a re-fetch) doesn't count twice.
-    s = reduce(s, { type: "message", session: b, message: replyB });
-    expect(s.unseen.b).toBe(1);
-    // A reply in the selected session isn't "unseen".
-    s = reduce(s, { type: "message", session: a, message: msg({ messageId: "r2", seq: 1, sessionId: "a", role: "assistant" }) });
-    expect(s.unseen.a).toBeUndefined();
-    // Selecting clears the badge.
+  it("joins multi-part streamed text in part order", () => {
+    let s = authed([oc({ sessionId: "ses_a" })], OK, "ses_a");
+    s = reduce(s, { type: "delta", sessionId: "ses_a", messageId: "r1", ordinal: 1, delta: "Second.", at: 1 });
+    s = reduce(s, { type: "delta", sessionId: "ses_a", messageId: "r1", ordinal: 0, delta: "First.", at: 1 });
+    expect(visibleMessages(s, "ses_a")[0]!.text).toBe("First.\n\nSecond.");
+  });
+
+  it("shows a sent message right away until the transcript confirms it", () => {
+    let s = authed([oc({ sessionId: "ses_a" })], OK, "ses_a");
+    s = reduce(s, { type: "sent", message: msg({ messageId: "u9", text: "go", createdAt: 9 }) });
+    expect(visibleMessages(s, "ses_a").map((m) => m.messageId)).toEqual(["u9"]);
+    s = reduce(s, { type: "messages", sessionId: "ses_a", messages: [msg({ messageId: "u9", text: "go", createdAt: 9 })] });
+    expect(s.pending.ses_a).toEqual([]);
+    expect(visibleMessages(s, "ses_a").map((m) => m.messageId)).toEqual(["u9"]);
+  });
+
+  it("counts new replies in sessions you aren't looking at", () => {
+    let s = authed([oc({ sessionId: "a" }), oc({ sessionId: "b" })], OK, "a");
+    s = reduce(s, { type: "delta", sessionId: "b", messageId: "r1", ordinal: 0, delta: "x", at: 1 });
+    s = reduce(s, { type: "delta", sessionId: "b", messageId: "r1", ordinal: 0, delta: "y", at: 1 });
+    s = reduce(s, { type: "delta", sessionId: "a", messageId: "r2", ordinal: 0, delta: "z", at: 1 });
+    expect(s.unseen).toEqual({ b: 1 });
     s = reduce(s, { type: "select", sessionId: "b" });
-    expect(s.unseen.b).toBeUndefined();
+    expect(s.unseen).toEqual({});
   });
 
-  it("a pushed message for a brand-new session adds it", () => {
-    const fresh = session({ sessionId: "web-1", kind: "browser", title: "New chat", state: "waiting_for_agent" });
-    const s = reduce(authed(), { type: "message", session: fresh, message: msg({ messageId: "m", seq: 1, sessionId: "web-1" }) });
-    expect(s.sessions.map((x) => x.sessionId)).toEqual(["web-1"]);
-    expect(s.selectedId).toBe("web-1");
-    expect(s.messages["web-1"]).toHaveLength(1);
-  });
-
-  it("removing the selected session selects another", () => {
-    const a = session({ sessionId: "a" });
-    const b = session({ sessionId: "b" });
-    let s = reduce(authed(), { type: "sessions", sessions: [a, b], preferredId: "a" });
-    s = reduce(s, { type: "removed", sessionId: "a" });
-    expect(s.sessions.map((x) => x.sessionId)).toEqual(["b"]);
-    expect(s.selectedId).toBe("b");
-  });
-
-  it("can only send while connected to a live session", () => {
-    const a = session({ sessionId: "a" });
-    const s = reduce(authed(), { type: "sessions", sessions: [a] });
-    expect(canSend(s)).toBe(true);
-    expect(canSend({ ...s, connection: "closed" })).toBe(false);
-    expect(canSend(reduce(s, { type: "sessions", sessions: [{ ...a, state: "disconnected" }] }))).toBe(false);
-    expect(canSend(authed())).toBe(false);
-    // Queuing for an agent that isn't listening yet is allowed.
-    expect(canSend(reduce(authed(), { type: "sessions", sessions: [session({ sessionId: "w", kind: "browser", state: "waiting_for_agent" })] }))).toBe(true);
+  it("can send only to OpenCode sessions, while connected and while OpenCode is reachable", () => {
+    expect(canSend(authed([oc({ sessionId: "a" })]))).toBe(true);
+    expect(canSend(authed([oc({ sessionId: "a", state: "busy" })]))).toBe(true);
+    expect(canSend(authed([agent({ sessionId: "mcp-1" })]))).toBe(false);
+    expect(canSend(authed([oc({ sessionId: "a" })], { state: "unavailable", directories: [] }))).toBe(false);
+    expect(canSend({ ...authed([oc({ sessionId: "a" })]), connection: "closed" })).toBe(false);
   });
 });
 
-describe("side panel labels and banners", () => {
-  it("labels sessions with their state, queue and unseen replies", () => {
-    expect(sessionOptionLabel(session({ sessionId: "a", state: "listening" }))).toBe("Claude Code · shop — listening");
-    expect(sessionOptionLabel(session({ sessionId: "a", queuedCount: 2 }), 1)).toBe("Claude Code · shop — not listening · 2 queued · 1 new");
-    expect(sessionOptionLabel(session({ sessionId: "w", kind: "browser", title: "New chat", state: "waiting_for_agent" }))).toBe("New chat — no agent yet");
+describe("live transcript updates (newest messages merged into what's shown)", () => {
+  const ids = (list: ChatMessage[] | null) => list?.map((m) => m.messageId) ?? null;
+  const shown = [
+    msg({ messageId: "u1", text: "why?" }),
+    msg({ messageId: "a1", role: "assistant", text: "Let me look." }),
+    msg({ messageId: "u2", text: "and the tax?" }),
+    msg({ messageId: "a2", role: "assistant", text: "Check", streaming: true }),
+  ];
+
+  it("newer copies replace shown ones, new messages are appended, older ones are kept", () => {
+    const merged = mergeTranscript(shown, [
+      msg({ messageId: "u2", text: "and the tax?" }),
+      msg({ messageId: "a2", role: "assistant", text: "Checking the tax rules." }),
+      msg({ messageId: "a3", role: "assistant", text: "chromanche_page_snapshot", activity: true }),
+    ]);
+    expect(ids(merged)).toEqual(["u1", "a1", "u2", "a2", "a3"]);
+    expect(merged![3]).toEqual(msg({ messageId: "a2", role: "assistant", text: "Checking the tax rules." }));
+  });
+
+  it("drops shown messages OpenCode no longer reports after the overlap (a revert)", () => {
+    expect(ids(mergeTranscript(shown, [shown[0]!, shown[1]!]))).toEqual(["u1", "a1"]);
+  });
+
+  it("asks for the whole window when the newest messages don't line up with what's shown", () => {
+    expect(mergeTranscript(shown, [msg({ messageId: "u7" }), msg({ messageId: "a7", role: "assistant" })])).toBeNull();
+    expect(mergeTranscript(shown, [])).toBeNull();
+    expect(mergeTranscript([], [msg({ messageId: "u1" })])).toBeNull();
+  });
+
+  it("a merged update confirms sends and ends the live stream like a full one", () => {
+    let s = authed([oc({ sessionId: "ses_a" })], OK, "ses_a");
+    s = reduce(s, { type: "messages", sessionId: "ses_a", messages: shown });
+    s = reduce(s, { type: "delta", sessionId: "ses_a", messageId: "a2", ordinal: 0, delta: "Checking the tax", at: 5 });
+    s = reduce(s, { type: "sent", message: msg({ messageId: "u3", text: "thanks", createdAt: 9 }) });
+    const merged = mergeTranscript(s.messages.ses_a!, [
+      msg({ messageId: "a2", role: "assistant", text: "Checking the tax rules." }),
+      msg({ messageId: "u3", text: "thanks", createdAt: 9 }),
+    ])!;
+    s = reduce(s, { type: "messages", sessionId: "ses_a", messages: merged });
+    expect(s.live.a2).toBeUndefined();
+    expect(s.pending.ses_a).toEqual([]);
+    expect(visibleMessages(s, "ses_a").map((m) => [m.messageId, m.text])).toEqual([
+      ["u1", "why?"],
+      ["a1", "Let me look."],
+      ["u2", "and the tax?"],
+      ["a2", "Checking the tax rules."],
+      ["u3", "thanks"],
+    ]);
+  });
+});
+
+describe("side panel labels, groups and banners", () => {
+  it("labels sessions with their state and unseen replies", () => {
+    expect(sessionOptionLabel(oc({ sessionId: "a", state: "busy" }))).toBe("Fix the cart — working…");
+    expect(sessionOptionLabel(oc({ sessionId: "a", state: "waiting" }), 2)).toBe("Fix the cart — needs your approval · 2 new");
+    expect(sessionOptionLabel(agent({ sessionId: "mcp-1" }))).toBe("Claude Code · api — browser only");
+  });
+
+  it("groups OpenCode sessions by folder, other agents last", () => {
+    const groups = groupSessions([
+      agent({ sessionId: "mcp-1" }),
+      oc({ sessionId: "a", directory: "/w/shop" }),
+      oc({ sessionId: "b", directory: "/w/api" }),
+      oc({ sessionId: "c", directory: "/w/shop" }),
+    ]);
+    expect(groups.map((g) => [g.label, g.sessions.map((s) => s.sessionId)])).toEqual([
+      ["OpenCode · api", ["b"]],
+      ["OpenCode · shop", ["a", "c"]],
+      ["Other agents (browser only)", ["mcp-1"]],
+    ]);
   });
 
   it("maps the service worker's connection status", () => {
     expect(toConnStatus("authed")).toBe("authed");
     expect(toConnStatus("weird")).toBe("unknown");
-    expect(toConnStatus(undefined)).toBe("unknown");
-    expect(connectionLabel("authed")).toBe("Connected");
     expect(connectionLabel("badToken")).toBe("Pairing failed");
   });
 
   it("explains a missing or rejected connection", () => {
     expect(bannerFor({ ...initialPanelState, connection: "closed" })).toMatchObject({ tone: "warn", text: expect.stringMatching(/Not connected/) });
     expect(bannerFor({ ...initialPanelState, connection: "badToken" })).toMatchObject({ action: { id: "open-settings" } });
-    expect(bannerFor(authed())).toMatchObject({ tone: "info", text: expect.stringMatching(/No agent sessions yet/) });
   });
 
-  it("tells the user how to start the chat loop when the agent isn't listening", () => {
-    const s = reduce(authed(), { type: "sessions", sessions: [session({ sessionId: "a" })] });
-    const b = bannerFor(s)!;
-    expect(b.text).toMatch(/Claude Code · shop isn't listening/);
-    expect(b.commands).toEqual([
-      { client: "Claude Code", command: "/mcp__chromanche__chat" },
-      { client: "OpenCode", command: "/chromanche:chat" },
-    ]);
-    expect(b.ask).toMatch(/Chromanche side panel/);
-    expect(b.action).toBeUndefined();
+  it("tells you chat needs OpenCode when you pick another agent, but that it still drives the browser", () => {
+    const s = authed([agent({ sessionId: "mcp-1" })], { state: "ok", directories: [] });
+    expect(bannerFor(s)).toEqual({
+      tone: "info",
+      text: "Chat works with OpenCode sessions only. Claude Code · api is connected and can drive this browser — talk to it in its own window.",
+    });
   });
 
-  it("shows listening / working states for the selected agent", () => {
-    const listening = reduce(authed(), { type: "sessions", sessions: [session({ sessionId: "a", state: "listening" })] });
-    expect(bannerFor(listening)).toMatchObject({ tone: "ok", text: expect.stringMatching(/is listening/) });
-    const busy = reduce(authed(), { type: "sessions", sessions: [session({ sessionId: "a", state: "busy" })] });
-    expect(bannerFor(busy)).toMatchObject({ tone: "busy", text: expect.stringMatching(/working/) });
+  it("explains when OpenCode isn't running or has no session with Chromanche yet", () => {
+    expect(bannerFor(authed([], { state: "unavailable", message: "OpenCode's background service isn't running (start OpenCode).", directories: [] }))).toMatchObject({
+      tone: "warn",
+      text: expect.stringMatching(/^Chat needs OpenCode: OpenCode's background service isn't running/),
+    });
+    expect(bannerFor(authed([], { state: "ok", directories: [] }))!.text).toMatch(/No OpenCode session has Chromanche connected yet/);
+    expect(bannerFor(authed([], OK))!.text).toMatch(/click ＋ to start one/);
   });
 
-  it("a + New chat explains how an agent joins, names the agent once attached, and can be closed", () => {
-    const waiting = reduce(authed(), {
-      type: "sessions",
-      sessions: [session({ sessionId: "web-1", kind: "browser", title: "New chat", state: "waiting_for_agent" })],
-    });
-    expect(bannerFor(waiting)).toMatchObject({
-      commands: chatCommands("new"),
-      action: { id: "close-chat" },
-    });
-    const attached = reduce(authed(), {
-      type: "sessions",
-      sessions: [session({ sessionId: "web-1", kind: "browser", title: "Bug triage", state: "listening", clientName: "opencode", cwd: "/w/api" })],
-    });
-    expect(bannerFor(attached)!.text).toBe("OpenCode · api is listening — messages go straight to it.");
-    const idle = reduce(authed(), {
-      type: "sessions",
-      sessions: [session({ sessionId: "web-1", kind: "browser", title: "Bug triage", state: "idle", clientName: "opencode", cwd: "/w/api" })],
-    });
-    expect(bannerFor(idle)).toMatchObject({ commands: chatCommands("web-1"), action: { id: "close-chat" } });
-  });
-
-  it("an ended session can be removed", () => {
-    const s = reduce(authed(), { type: "sessions", sessions: [session({ sessionId: "a", state: "disconnected" })] });
-    expect(bannerFor(s)).toMatchObject({ tone: "warn", action: { id: "remove-session" } });
+  it("shows working / retrying with a Stop button, and permission prompts", () => {
+    expect(bannerFor(authed([oc({ sessionId: "a", state: "busy" })]))).toMatchObject({ tone: "busy", action: { id: "stop", label: "Stop" } });
+    expect(bannerFor(authed([oc({ sessionId: "a", state: "retrying" })]))).toMatchObject({ action: { id: "stop" } });
+    expect(bannerFor(authed([oc({ sessionId: "a", state: "waiting" })]))).toMatchObject({ tone: "warn", text: expect.stringMatching(/approve a permission request/) });
+    expect(bannerFor(authed([oc({ sessionId: "a" })]))).toBeNull();
   });
 });

@@ -85,8 +85,20 @@ interface ExtensionEntry {
 
 const DEFAULT_PROFILE = "default";
 
+/**
+ * Browsers put an Origin on every WebSocket handshake; local processes (MCP
+ * proxies, tests) send none. Only a Chromium extension origin may connect
+ * from a browser. Without this, any web page could open ws://127.0.0.1:<port>
+ * and authenticate — the derived pairing token is computable from the
+ * timezone and OS — then drive the browser as a proxy, or, through the side
+ * panel's chat methods, prompt the user's OpenCode agent.
+ */
+export function isAllowedOrigin(origin: string | undefined): boolean {
+  return origin === undefined || /^chrome-extension:\/\/[a-p]{32}$/.test(origin);
+}
+
 export class BridgeServer {
-  private wss?: WebSocketServer;
+  private wss?: WebSocketServer | undefined;
   // Map of profile tag → extension entry. Anonymous connections (no profile)
   // are stored under "default" so legacy (v0.5.x) extensions keep working.
   private extensions = new Map<string, ExtensionEntry>();
@@ -121,7 +133,15 @@ export class BridgeServer {
 
   async listen(port: number): Promise<number> {
     return new Promise((resolve, reject) => {
-      this.wss = new WebSocketServer({ host: "127.0.0.1", port });
+      this.wss = new WebSocketServer({
+        host: "127.0.0.1",
+        port,
+        verifyClient: (info: { req: { headers: Record<string, string | string[] | undefined> } }) => {
+          const h = info.req.headers;
+          const origin = h.origin ?? h["sec-websocket-origin"];
+          return isAllowedOrigin(Array.isArray(origin) ? origin[0] : origin);
+        },
+      });
       const onStartupError = (err: Error) => reject(err);
       this.wss.once("listening", () => {
         this.wss!.off("error", onStartupError);

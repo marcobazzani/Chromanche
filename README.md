@@ -10,7 +10,7 @@ Lets any MCP-capable coding agent drive your real, logged-in Chrome through a lo
 
 ## What you get
 
-MCP tools exposed over stdio, relayed to the extension over a localhost WebSocket. Current set (34 tools):
+MCP tools exposed over stdio, relayed to the extension over a localhost WebSocket. Current set (v0.14.0, 31 tools):
 
 - **Tabs:** `tabs_list`, `tabs_create`, `tabs_close`, `tabs_activate`
 - **Navigation & read:** `page_navigate`, `page_snapshot` (uid-annotated a11y tree / text / dom, optional bounds; `since:"last"` returns only changed lines since the tab's previous snapshot — a token/speed saver on heavy pages), `page_screenshot` (captures the named tab, even in the background; scaled to fit vision models, and the pixel positions you read off it go straight to `page_click_xy`; optional `clip` to zoom into a region)
@@ -20,25 +20,24 @@ MCP tools exposed over stdio, relayed to the extension over a localhost WebSocke
 - **Network / JS:** `page_fetch`, `page_eval_js` (optional `frame`: the focused frame or a URL pattern, including cross-origin iframes), `console_read`, `network_read`, `network_get_request` (headers + body of one buffered request — drill into a failed Office365/Graph call; observational, never claims)
 - **Multi-profile:** `chromanche_list_profiles` + optional `profile` field on every tool
 - **Session:** `session_release`
-- **Side-panel chat:** `chat_list_sessions`, `chat_wait`, `chat_reply`, plus the `chat` MCP prompt — talk to your agent from Chrome (see below)
 
 The default `page_snapshot` mode returns a **CDP accessibility tree with stable uids** — each interactive element gets a `[uid]` you pass directly to click/type/hover. No CSS selector guessing. Set `includeBounds=true` to add `bbox=x,y,w,h` for accessible nodes when you need stronger visual positioning. All interaction tools support `includeSnapshot=true` to get an updated tree in the response, reducing round-trips.
 
 **Multi-profile (v0.6.0+):** install the extension in multiple Chrome profiles — each generates a stable tag derived from `chrome.runtime.id`. Connected profiles appear in `chromanche_list_profiles`; pass `profile: "<tag>"` on any tool call to target a specific one. When exactly one profile is connected, the `profile` field is optional (auto-routes). When multiple are connected and the field is omitted, the tool returns a structured error with the list. Each Chrome profile can set a human-readable label in the side panel's Settings (⚙).
 
-**Zero-config pairing (v0.5.0+):** the MCP server and the extension both derive the same WebSocket port and auth token from `sha256(timezone + platform + salt)`. No copy-paste, no port config (except under WSL, see below). Set `CHROMANCHE_TOKEN` / `CHROMANCHE_PORT` on the server and paste matching values into the side panel's Settings (⚙) → **Advanced — override pairing** if you need to override.
+**Zero-config pairing (v0.5.0+):** the MCP server and the extension both derive the same WebSocket port and auth token from `sha256(timezone + platform + salt)`. No copy-paste, no port config (except under WSL, see below). Set `CHROMANCHE_TOKEN` / `CHROMANCHE_PORT` on the server and paste matching values into the side panel's Settings (⚙) → **Advanced — override pairing** if you need to override. Because a web page could compute the derived token too, the server also refuses WebSocket connections that come from a web page: only the extension's own origin (and local processes, which send no origin) may connect.
 
 **Note on concurrent MCP sessions:** one session becomes the local WebSocket leader; concurrent sessions that hit the same derived port join it through the built-in proxy path. This lets multiple MCP clients or client sessions share the same connected extension without manual port changes.
 
 Every interactive tool auto-claims its target tab: the tab is put into a distinct orange **"Agent"** tab group and gets an amber pulsing border + "Agent is using this tab" pill — so you always know when an MCP client is driving.
 
-## Chat from the side panel
+## Chat from the side panel (OpenCode)
 
-Click the Chromanche toolbar icon to open its side panel. It lists every MCP client session connected to Chromanche — e.g. "Claude Code · my-project", "OpenCode · api" — so you can pick one and type to it from the browser instead of the terminal. **＋** starts a new chat that any agent can join.
+Click the Chromanche toolbar icon to open its side panel. It lists the [OpenCode](https://opencode.ai) sessions of every folder where OpenCode runs Chromanche, with their history, and lets you type to one from the browser: the message goes straight into the session (the TUI shows it live), the agent starts at once — or, if it's busy, picks it up before its next step — and its reply streams back into the panel. **Stop** interrupts a running session, **＋** starts a new one in that folder. Nothing polls and the agent calls no extra tools: the panel talks to OpenCode's own local service (`127.0.0.1`, found through `~/.local/state/opencode/service.json`) through the Chromanche MCP server.
 
-MCP has no way to wake an idle agent, so the agent has to be listening: it calls `chat_wait`, does what you asked (driving Chrome with the other tools if needed), answers with `chat_reply`, and waits again. Start that loop with the `chat` prompt — `/mcp__chromanche__chat` in Claude Code, `/chromanche:chat` in OpenCode (add `new` to join a chat started with ＋) — or just ask the agent to "listen for my messages in the Chromanche side panel". Messages you send while it isn't listening queue up and are delivered on its next `chat_wait`; the panel shows whether each session is listening, working, or not listening.
+Other MCP clients connected to Chromanche (Claude Code, Codex, Copilot CLI, …) are listed as **browser only**: they drive the browser exactly as before, but can't be chatted with — MCP gives a server no way to start an idle agent's turn, and only OpenCode exposes one.
 
-Chats live in the memory of the local MCP server only: nothing is written to disk, and history resets when the agent session hosting the server exits. What you type goes to that agent, and from there to whichever LLM backend it uses — same as typing in its terminal.
+What you type goes to the OpenCode session and from there to whichever LLM backend it uses — the same as typing in its terminal. Chromanche keeps no chat history of its own.
 
 ## Requirements
 
@@ -71,6 +70,6 @@ curl -fsSL https://raw.githubusercontent.com/marcobazzani/Chromanche/main/script
 
 ## Known limitations
 
-- Side-panel chat only reaches an agent while it is in its `chat_wait` loop. Each `chat_wait` that times out with no message (every ~50 s by default) costs the agent a short model turn; stop the loop when you're done ("stop listening").
+- Side-panel chat works with OpenCode 2.x sessions only; other MCP clients appear there as browser-only. Permission prompts OpenCode raises while working from a panel message still have to be answered in OpenCode (the panel shows that it's waiting).
 - The overlay cannot inject into `chrome://` pages, the Chrome Web Store, or sites with particularly aggressive CSP — the tab group badge and an orange toolbar dot still appear, but the border does not.
 - Developer-mode extension install only (no Chrome Web Store listing yet — manifest and privacy policy are ready).

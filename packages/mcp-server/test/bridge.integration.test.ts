@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
-import { BridgeServer } from "../src/bridge.js";
+import { BridgeServer, isAllowedOrigin } from "../src/bridge.js";
 
 describe("BridgeServer integration", () => {
   let server: BridgeServer;
@@ -320,9 +320,10 @@ describe("BridgeServer integration", () => {
       event: "chat.sessions" as const,
       data: {
         sessions: [{
-          sessionId: "mcp-1", title: "Claude Code · app", kind: "mcp" as const, state: "idle" as const,
-          connectedAt: 1, lastActivityAt: 1, queuedCount: 0, messageCount: 0,
+          sessionId: "mcp-1", title: "Claude Code · app", kind: "agent" as const, state: "unsupported" as const,
+          clientName: "claude-code", directory: "/w/app", updatedAt: 1,
         }],
+        opencode: { state: "unavailable" as const, directories: [] },
       },
     };
     server.broadcastEvent(ev);
@@ -343,5 +344,53 @@ describe("BridgeServer integration", () => {
     const code = await new Promise<number>((r) => ws.once("close", (c) => r(c)));
     expect(code).toBe(4003);
     expect(handler).not.toHaveBeenCalled();
+  });
+
+  // Web pages can compute the derived pairing token (timezone + OS), so the
+  // token alone can't keep them out: the handshake's Origin must.
+  it("refuses WebSocket handshakes from web pages, before any token is checked", async () => {
+    const handoff = vi.fn();
+    server.setProxyHandler(() => handoff());
+    for (const origin of ["https://evil.example", "http://localhost:3000", "null", "file://"]) {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}`, { origin });
+      const status = await new Promise<number | string>((resolve) => {
+        ws.once("unexpected-response", (_req, res) => resolve(res.statusCode ?? 0));
+        ws.once("open", () => resolve("opened"));
+        ws.once("error", () => resolve("error"));
+      });
+      expect(status, origin).toBe(401);
+    }
+    expect(handoff).not.toHaveBeenCalled();
+    expect(server.isConnected()).toBe(false);
+  });
+
+  it("accepts the Chrome extension's origin and origin-less local clients", async () => {
+    const ext = new WebSocket(`ws://127.0.0.1:${port}`, { origin: "chrome-extension://abcdefghijklmnopabcdefghijklmnop" });
+    await new Promise<void>((r) => ext.once("open", () => r()));
+    ext.send(JSON.stringify({ type: "hello", token: "secret-token", profile: "work" }));
+    await vi.waitFor(() => { if (!server.isConnected()) throw new Error("not authed"); });
+    ext.close();
+
+    const local = new WebSocket(`ws://127.0.0.1:${port}`);
+    await expect(new Promise<void>((r, j) => { local.once("open", () => r()); local.once("error", j); })).resolves.toBeUndefined();
+    local.close();
+
+    const bogusExt = new WebSocket(`ws://127.0.0.1:${port}`, { origin: "chrome-extension://not-an-extension-id" });
+    const status = await new Promise<number | string>((resolve) => {
+      bogusExt.once("unexpected-response", (_req, res) => resolve(res.statusCode ?? 0));
+      bogusExt.once("open", () => resolve("opened"));
+    });
+    expect(status).toBe(401);
+  });
+});
+
+describe("isAllowedOrigin", () => {
+  it("allows no origin and Chromium extension origins only", () => {
+    expect(isAllowedOrigin(undefined)).toBe(true);
+    expect(isAllowedOrigin("chrome-extension://abcdefghijklmnopabcdefghijklmnop")).toBe(true);
+    expect(isAllowedOrigin("chrome-extension://ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOP")).toBe(false);
+    expect(isAllowedOrigin("https://example.com")).toBe(false);
+    expect(isAllowedOrigin("null")).toBe(false);
+    expect(isAllowedOrigin("")).toBe(false);
   });
 });

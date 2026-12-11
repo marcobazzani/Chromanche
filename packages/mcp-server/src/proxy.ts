@@ -8,6 +8,17 @@ export interface ProxyIdentity {
   sessionId: string;
   cwd: string;
   pid: number;
+  /** Filled in from the client's initialize as it passes through. */
+  clientName?: string;
+  clientVersion?: string;
+}
+
+/** Remember the MCP clientInfo from an initialize request on the identity. */
+export function noteClientInfo(identity: ProxyIdentity | undefined, msg: JSONRPCMessage): void {
+  if (!identity || !("method" in msg) || msg.method !== "initialize") return;
+  const info = (msg.params as { clientInfo?: { name?: unknown; version?: unknown } } | undefined)?.clientInfo;
+  if (typeof info?.name === "string" && info.name) identity.clientName = info.name.slice(0, 128);
+  if (typeof info?.version === "string" && info.version) identity.clientVersion = info.version.slice(0, 128);
 }
 
 export interface RunProxyOptions {
@@ -121,6 +132,7 @@ export async function runProxy(cfg: Config, { identity, takeover }: RunProxyOpti
   };
 
   stdio.onmessage = (msg) => {
+    noteClientInfo(identity, msg);
     if (connected && ws && ws.readyState === WebSocket.OPEN) {
       try { ws.send(JSON.stringify({ type: "mcp-request", msg })); } catch { /* ignore */ }
     } else {

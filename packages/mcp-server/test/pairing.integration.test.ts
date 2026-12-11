@@ -11,6 +11,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { derivePairing } from "@chromanche/shared";
 import tsupConfig from "../tsup.config.js";
 import { WSL_PORT, WSL_TOKEN_RE, isWsl } from "../src/wsl.js";
+import { FakeOpenCode } from "./fake-opencode.js";
 
 /**
  * Spawns the real MCP server binary (built from the current sources, so a
@@ -78,7 +79,12 @@ interface Spawned {
   close: () => Promise<void>;
 }
 
-async function spawnServer(port: number, home: string, extraEnv: Record<string, string> = {}): Promise<Spawned> {
+async function spawnServer(
+  port: number,
+  home: string,
+  extraEnv: Record<string, string> = {},
+  clientName = "pairing-test",
+): Promise<Spawned> {
   await waitPortFree(port);
   // Deliberately minimal, like MCP clients that whitelist env vars. No
   // CHROMANCHE_* or WSL_* leaks in from the developer's shell.
@@ -89,7 +95,7 @@ async function spawnServer(port: number, home: string, extraEnv: Record<string, 
     ...extraEnv,
   };
   const transport = new StdioClientTransport({ command: process.execPath, args: [entry], env, stderr: "pipe" });
-  const client = new Client({ name: "pairing-test", version: "0.0.0" }, { capabilities: {} });
+  const client = new Client({ name: clientName, version: "0.0.0" }, { capabilities: {} });
   await client.connect(transport);
   let buf = "";
   // Paused-mode stream: anything written before this listener is buffered, not lost.
@@ -399,10 +405,15 @@ describe.runIf(!isWsl())("pairing outside WSL stays automatic", () => {
   }, 20_000);
 });
 
-describe.runIf(!isWsl())("side-panel chat across real MCP server processes", () => {
-  // Real binaries: the follower announces itself through proxy.ts's hello, and
-  // keeps its chat session id when it takes over as leader.
-  it("lists leader and follower sessions, routes a panel message to the follower, and keeps its id across takeover", async () => {
+describe.runIf(!isWsl())("side panel across real MCP server processes", () => {
+  type Listed = {
+    sessions: Array<{ sessionId: string; kind: string; title: string; clientName?: string; directory?: string; state: string }>;
+    opencode: { state: string; directories: string[] };
+  };
+
+  // Real binaries: the follower announces itself through proxy.ts's hello and
+  // keeps its id when it takes over as leader.
+  it("lists leader and follower harnesses as browser-only agents, and keeps the follower's id across takeover", async () => {
     const expected = await derivePairing({ timezone: TZ, platform: process.platform });
     const home = newHome();
     const hub = await spawnServer(expected.port, home);
@@ -419,29 +430,24 @@ describe.runIf(!isWsl())("side-panel chat across real MCP server processes", () 
       await vi.waitFor(() => expect(followerErr).toContain("Joining as proxy"), { timeout: 10_000, interval: 50 });
 
       ws = await connectExtension(expected.port, expected.token, "panel");
-      type Listed = { sessions: Array<{ sessionId: string; title: string; clientName?: string; cwd?: string; pid?: number; state: string }> };
-      let listed: Listed = { sessions: [] };
+      let listed: Listed = { sessions: [], opencode: { state: "", directories: [] } };
       await vi.waitFor(async () => {
         listed = await extensionCall<Listed>(ws!, "chat.listSessions", {});
         expect(listed.sessions.map((s) => s.clientName).sort()).toEqual(["follower-agent", "pairing-test"]);
       }, WAIT);
+      // No OpenCode service in this HOME: the panel says so, and lists the clients as browser-only.
+      expect(listed.opencode).toMatchObject({ state: "unavailable", directories: [] });
       const mine = listed.sessions.find((s) => s.clientName === "follower-agent")!;
-      expect(mine).toMatchObject({ cwd: process.cwd(), state: "idle", title: `follower-agent · ${basename(process.cwd())}` });
-      expect(mine.pid).toBeGreaterThan(0);
+      expect(mine).toMatchObject({
+        kind: "agent",
+        state: "unsupported",
+        directory: process.cwd(),
+        title: `follower-agent · ${basename(process.cwd())}`,
+      });
       expect(mine.sessionId).toMatch(/^mcp-[0-9a-f]{12}$/);
+      await expect(extensionCall(ws, "chat.sendMessage", { sessionId: mine.sessionId, text: "hi" })).rejects.toThrow(/OpenCode sessions only/);
 
-      // The panel's message reaches the follower's chat_wait through the hub.
-      const waiting = follower.callTool({ name: "chat_wait", arguments: { timeoutMs: 10_000 } });
-      await vi.waitFor(async () => {
-        const { sessions } = await extensionCall<Listed>(ws!, "chat.listSessions", {});
-        expect(sessions.find((s) => s.sessionId === mine.sessionId)?.state).toBe("listening");
-      }, WAIT);
-      await extensionCall(ws, "chat.sendMessage", { sessionId: mine.sessionId, text: "hello follower" });
-      const got = JSON.parse(((await waiting).content as Array<{ text: string }>)[0]!.text);
-      expect(got).toMatchObject({ sessionId: mine.sessionId, timedOut: false });
-      expect(got.messages.map((m: { text: string }) => m.text)).toEqual(["hello follower"]);
-
-      // The leader exits; the follower becomes the hub under the same session id.
+      // The leader exits; the follower becomes the hub under the same id.
       ws.close();
       await hub.client.close();
       await vi.waitFor(() => expect(followerErr).toContain("took over as leader"), { timeout: 15_000, interval: 100 });
@@ -454,6 +460,52 @@ describe.runIf(!isWsl())("side-panel chat across real MCP server processes", () 
       ws?.close();
       await follower.close();
       await waitPortFree(expected.port);
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 40_000);
+
+  // The built binary finds OpenCode's service through XDG_STATE_HOME, lists the
+  // OpenCode sessions of the folder it was started in, and relays a panel
+  // message into one, streaming the reply back.
+  it("an OpenCode client's sessions can be chatted with through the real binary", async () => {
+    const expected = await derivePairing({ timezone: TZ, platform: process.platform });
+    const home = newHome();
+    const oc = await FakeOpenCode.start();
+    oc.addSession({ id: "ses_here", title: "Work in this folder", directory: process.cwd() });
+    oc.addSession({ id: "ses_there", title: "Another folder", directory: "/somewhere/else" });
+    oc.onPrompt = (sessionId) => void oc.reply(sessionId, "Done, all green.", { chunks: 2 });
+    const s = await spawnServer(expected.port, home, { XDG_STATE_HOME: oc.stateDir }, "opencode");
+    let ws: WebSocket | undefined;
+    try {
+      ws = await connectExtension(expected.port, expected.token, "panel");
+      const events: Array<{ event: string; data: any }> = [];
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString());
+        if (msg.type === "event") events.push(msg);
+      });
+      let listed: Listed = { sessions: [], opencode: { state: "", directories: [] } };
+      await vi.waitFor(async () => {
+        listed = await extensionCall<Listed>(ws!, "chat.listSessions", {});
+        expect(listed.sessions.map((x) => x.sessionId)).toEqual(["ses_here"]);
+      }, WAIT);
+      expect(listed.opencode).toEqual({ state: "ok", directories: [process.cwd()] });
+
+      await vi.waitFor(() => expect(oc.streamCount).toBe(1), WAIT);
+      await extensionCall(ws, "chat.sendMessage", { sessionId: "ses_here", text: "run the tests" });
+      expect(oc.prompts).toEqual([{ sessionId: "ses_here", text: "run the tests" }]);
+      await vi.waitFor(() => {
+        expect(events.filter((e) => e.event === "chat.delta").map((e) => e.data.delta).join("")).toBe("Done, all green.");
+      }, WAIT);
+      await vi.waitFor(async () => {
+        const { messages } = await extensionCall<{ messages: Array<{ role: string; text: string }> }>(ws!, "chat.getMessages", { sessionId: "ses_here" });
+        expect(messages.map((m) => [m.role, m.text])).toEqual([["user", "run the tests"], ["assistant", "Done, all green."]]);
+      }, WAIT);
+      // OpenCode's password only ever goes to OpenCode.
+      expect(s.stderr()).not.toContain(oc.password);
+    } finally {
+      ws?.close();
+      await s.close();
+      await oc.stop();
       rmSync(home, { recursive: true, force: true });
     }
   }, 40_000);

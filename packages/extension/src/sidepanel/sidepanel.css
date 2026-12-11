@@ -140,24 +140,34 @@ code {
 .banner[data-tone="warn"] { border-left: 3px solid var(--warn); }
 .banner[data-tone="info"] { border-left: 3px solid var(--muted); }
 .banner p { margin: 0 0 4px; }
-.banner .cmds { display: flex; flex-direction: column; gap: 3px; margin: 4px 0; }
-.banner .cmd { display: flex; align-items: center; gap: 6px; }
-.banner .cmd .client { color: var(--muted); min-width: 78px; }
-.banner .cmd code { flex: 1; overflow-wrap: anywhere; }
-.banner .copy {
-  padding: 1px 6px;
-  font-size: 11px;
+.banner .action { margin-top: 4px; padding: 3px 10px; font-size: 12px; }
+
+/* ---------- "+ New" folder menu ---------- */
+
+.new-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+  background: var(--info-bg);
+}
+.new-menu .menu-title { margin: 0 0 2px; font-size: 12px; color: var(--muted); }
+.new-menu .menu-item {
+  text-align: left;
   background: transparent;
   color: var(--fg);
   border: 1px solid var(--line);
+  padding: 4px 8px;
 }
-.banner .action { margin-top: 4px; padding: 3px 8px; font-size: 12px; }
+.new-menu .menu-item:hover { border-color: var(--accent); background: var(--bg); }
 
 /* ---------- messages ---------- */
 
 .messages {
   flex: 1;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 10px;
   display: flex;
   flex-direction: column;
@@ -166,23 +176,40 @@ code {
 
 .empty { margin: auto; color: var(--muted); text-align: center; padding: 0 16px; }
 
-.msg { display: flex; flex-direction: column; max-width: 92%; }
+/* min-width: 0 lets bubbles shrink to the panel; wide code blocks scroll inside them instead. */
+.msg { display: flex; flex-direction: column; max-width: 92%; min-width: 0; }
 .msg-user { align-self: flex-end; align-items: flex-end; }
 .msg-assistant { align-self: flex-start; align-items: flex-start; }
-.msg-system { align-self: center; max-width: 100%; color: var(--muted); font-size: 11px; text-align: center; }
+.msg.activity {
+  align-self: flex-start;
+  max-width: 100%;
+  color: var(--muted);
+  font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  overflow-wrap: anywhere;
+}
 
 .bubble {
+  max-width: 100%;
+  min-width: 0;
   padding: 7px 10px;
   border-radius: 10px;
   overflow-wrap: anywhere;
 }
 .msg-user .bubble { background: var(--bubble-user); border-bottom-right-radius: 3px; }
 .msg-assistant .bubble { background: var(--bubble-agent); border-bottom-left-radius: 3px; }
-.msg-assistant.interim .bubble { font-style: italic; opacity: 0.8; }
+.msg.streaming .bubble > :last-child::after {
+  content: "▍";
+  margin-left: 1px;
+  color: var(--accent);
+  animation: blink 1s steps(2, start) infinite;
+}
+.thinking { color: var(--muted); font-style: italic; }
+@keyframes blink { to { visibility: hidden; } }
 
 .bubble .text { white-space: pre-wrap; }
 .bubble .text + .text, .bubble pre + .text, .bubble .text + pre { margin-top: 6px; }
 .bubble pre {
+  max-width: 100%;
   margin: 0;
   padding: 6px 8px;
   background: var(--code-bg);

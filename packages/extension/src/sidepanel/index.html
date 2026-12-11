@@ -9,10 +9,12 @@
   <body>
     <header class="topbar">
       <span id="conn" class="conn" data-status="unknown" role="img" aria-label="Starting…" title="Starting…"></span>
-      <select id="session" class="session" aria-label="Chat session"></select>
-      <button id="new-chat" class="icon-btn" type="button" title="New chat — any agent can join it" aria-label="New chat">＋</button>
+      <select id="session" class="session" aria-label="Session"></select>
+      <button id="new-chat" class="icon-btn" type="button" title="New OpenCode session" aria-label="New OpenCode session">＋</button>
       <button id="toggle-settings" class="icon-btn" type="button" title="Settings" aria-label="Settings" aria-expanded="false" aria-controls="settings">⚙</button>
     </header>
+
+    <nav id="new-menu" class="new-menu" hidden></nav>
 
     <section id="settings" class="settings" hidden>
       <p id="status-line" class="status-line">Status: …</p>
@@ -50,7 +52,7 @@
     <p id="toast" class="toast" role="alert" hidden></p>
 
     <form id="composer" class="composer">
-      <textarea id="input" rows="2" placeholder="Message the agent…" aria-label="Message"></textarea>
+      <textarea id="input" rows="2" placeholder="Message OpenCode…" aria-label="Message"></textarea>
       <button id="send" type="submit">Send</button>
     </form>
 

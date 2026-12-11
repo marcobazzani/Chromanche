@@ -30,25 +30,17 @@ import {
   NetworkReadParamsSchema,
   NetworkGetRequestParamsSchema,
   ProfilesListParamsSchema,
-  ChatListSessionsParamsSchema,
-  ChatWaitParamsSchema,
-  ChatReplyParamsSchema,
 } from "@chromanche/shared";
 import type { BridgeServer } from "./bridge.js";
-import type { ChatConnection } from "./chat-hub.js";
 
 type ToolContent =
   | { type: "text"; text: string }
   | { type: "image"; data: string; mimeType: string };
 type ToolResult = { content: ToolContent[] };
-/** Per-call context from the MCP request (e.g. the client cancelling it). */
-export interface ToolCallExtra {
-  signal?: AbortSignal;
-}
 interface Tool<P> {
   description: string;
   inputSchema: z.ZodTypeAny;
-  handler: (params: P, extra?: ToolCallExtra) => Promise<ToolResult>;
+  handler: (params: P) => Promise<ToolResult>;
 }
 
 /**
@@ -164,8 +156,6 @@ function redactOversizedBase64(value: unknown): unknown {
 export interface BuildToolsOptions {
   /** Appended to "no extension connected" errors (under WSL: how to pair by hand). */
   notConnectedHelp?: string | undefined;
-  /** This MCP session's handle on the hub's side-panel chat. Without it the chat_* tools fail. */
-  chat?: ChatConnection | undefined;
 }
 
 export function buildTools(bridge: BridgeServer, opts: BuildToolsOptions = {}) {
@@ -185,48 +175,6 @@ export function buildTools(bridge: BridgeServer, opts: BuildToolsOptions = {}) {
     inputSchema: ProfilesListParamsSchema,
     handler: async () => {
       return text(bridge.listProfiles());
-    },
-  };
-
-  // --- Side-panel chat. Hub-scoped: no profile, no tab claim, works before Chrome connects. ---
-  const chat = (): ChatConnection => {
-    if (!opts.chat) throw new Error("side-panel chat is not available on this MCP connection");
-    return opts.chat;
-  };
-
-  const chat_list_sessions: Tool<z.input<typeof ChatListSessionsParamsSchema>> = {
-    description:
-      "List the chats shown in the Chromanche side panel in Chrome: one per MCP client session connected to Chromanche (client name + working folder), plus chats the user started there with \"+ New\" that any agent can attach to. `isSelf` marks the session chat_wait/chat_reply use when you omit sessionId; `state` is idle | listening | busy | waiting_for_agent | disconnected; `queuedCount` is how many user messages wait to be picked up.",
-    inputSchema: ChatListSessionsParamsSchema,
-    handler: async (params) => {
-      const p = ChatListSessionsParamsSchema.parse(params ?? {});
-      return text({ sessions: chat().listSessions(p) });
-    },
-  };
-
-  const chat_wait: Tool<z.input<typeof ChatWaitParamsSchema>> = {
-    description:
-      "Wait for the user's next message(s) typed in the Chromanche side panel in Chrome. Returns {sessionId, timedOut, messages, lastSeq}. " +
-      "Loop: chat_wait → do what the user asked (drive Chrome with the other Chromanche tools as needed) → chat_reply → chat_wait again with the returned sessionId. " +
-      "On timedOut:true just call chat_wait again — keep listening until the user asks you to stop. " +
-      "Omit sessionId to use your own session; pass sessionId:\"next_unclaimed\" to attach to a chat the user started with \"+ New\" in the side panel (waits for one if none exists yet). " +
-      "Messages are handed out once; pass afterSeq (a previous lastSeq) to re-read everything after that point. Default timeout 50s, which stays under typical MCP tool-call limits.",
-    inputSchema: ChatWaitParamsSchema,
-    handler: async (params, extra) => {
-      const p = ChatWaitParamsSchema.parse(params ?? {});
-      return text(await chat().wait(p, extra?.signal));
-    },
-  };
-
-  const chat_reply: Tool<z.input<typeof ChatReplyParamsSchema>> = {
-    description:
-      "Send a message to the user in the Chromanche side panel (plain text; Markdown code fences, `inline code` and **bold** are rendered). The user only sees what you send with chat_reply. " +
-      "done=true (default) ends your turn; done=false posts an interim progress update while you keep working. " +
-      "Omit sessionId to answer in the session of your last chat_wait. The result's queuedUserCount > 0 means the user sent more messages meanwhile — call chat_wait to read them.",
-    inputSchema: ChatReplyParamsSchema,
-    handler: async (params) => {
-      const p = ChatReplyParamsSchema.parse(params);
-      return text(chat().reply(p));
     },
   };
 
@@ -742,6 +690,5 @@ export function buildTools(bridge: BridgeServer, opts: BuildToolsOptions = {}) {
     session_release,
     page_fetch, page_eval_js, console_read, network_read, network_get_request,
     page_batch,
-    chat_list_sessions, chat_wait, chat_reply,
   };
 }

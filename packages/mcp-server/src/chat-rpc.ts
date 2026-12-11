@@ -1,6 +1,6 @@
 import { ZodError, type z } from "zod";
 import { HUB_METHODS, type HubMethodName } from "@chromanche/shared";
-import type { ChatHub } from "./chat-hub.js";
+import type { ChatService } from "./chat.js";
 
 /** JSON-RPC error with a code, surfaced as-is in the response to the extension. */
 export class HubRpcError extends Error {
@@ -14,7 +14,7 @@ export type HubRpcHandler = (method: string, params: unknown) => Promise<unknown
 type HubHandlers = {
   [M in HubMethodName]: (
     params: z.output<(typeof HUB_METHODS)[M]["params"]>,
-  ) => z.input<(typeof HUB_METHODS)[M]["result"]>;
+  ) => Promise<z.input<(typeof HUB_METHODS)[M]["result"]>>;
 };
 
 function isHubMethod(method: string): method is HubMethodName {
@@ -30,16 +30,13 @@ function describeZodError(err: ZodError): string {
  * (HUB_METHODS). Params and results are validated against the shared schemas
  * in both directions.
  */
-export function createHubRpcHandler(hub: ChatHub): HubRpcHandler {
+export function createHubRpcHandler(chat: ChatService): HubRpcHandler {
   const handlers: HubHandlers = {
-    "chat.listSessions": (p) => ({ sessions: hub.listSessions(p) }),
-    "chat.createSession": (p) => ({ session: hub.createSession(p) }),
-    "chat.deleteSession": (p) => {
-      hub.deleteSession(p.sessionId);
-      return { ok: true };
-    },
-    "chat.getMessages": (p) => hub.getMessages(p.sessionId, { afterSeq: p.afterSeq, limit: p.limit }),
-    "chat.sendMessage": (p) => hub.sendUserMessage(p.sessionId, p.text),
+    "chat.listSessions": () => chat.listSessions(),
+    "chat.getMessages": async (p) => ({ messages: await chat.getMessages(p.sessionId, p.limit) }),
+    "chat.sendMessage": async (p) => ({ messageId: await chat.sendMessage(p.sessionId, p.text) }),
+    "chat.createSession": async (p) => ({ session: await chat.createSession(p.directory) }),
+    "chat.stop": async (p) => ({ stopped: await chat.stop(p.sessionId) }),
   };
 
   return async (method, rawParams) => {
@@ -52,7 +49,7 @@ export function createHubRpcHandler(hub: ChatHub): HubRpcHandler {
       if (err instanceof ZodError) throw new HubRpcError(-32602, `invalid params for ${method}: ${describeZodError(err)}`);
       throw err;
     }
-    const result = (handlers[method] as (p: unknown) => unknown)(params);
+    const result = await (handlers[method] as (p: unknown) => Promise<unknown>)(params);
     return spec.result.parse(result);
   };
 }
