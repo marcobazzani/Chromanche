@@ -67,6 +67,15 @@ jobs:
           cd packages/extension/dist
           zip -r "${{ github.workspace }}/chromanche-extension-${{ github.ref_name }}.zip" .
 
+      # Same build without the manifest "key" (which pins the unpacked ID):
+      # what the Chrome Web Store takes. Prerelease tags (v0.15.0-rc.1) carry
+      # the plain version in the manifest.
+      - name: package extension for the Chrome Web Store
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          node scripts/chrome-web-store.mjs package packages/extension/dist \
+            "chromanche-extension-${GITHUB_REF_NAME}-chrome-web-store.zip" --version "${VERSION%%-*}"
+
       - name: package mcp-server
         run: |
           cd packages/mcp-server
@@ -88,3 +97,16 @@ jobs:
           # (e.g. v0.10.0) when the dev/rc passes review on test machines.
           prerelease: ${{ contains(github.ref_name, '-') }}
           make_latest: ${{ contains(github.ref_name, '-') == false }}
+
+  # Stable tags go on to the Chrome Web Store (upload + submit for review).
+  # Skipped until the store item and its keyless Google access are set up —
+  # see docs/chrome-web-store.md.
+  chrome-web-store:
+    needs: release
+    if: ${{ !contains(github.ref_name, '-') && vars.CWS_EXTENSION_ID != '' }}
+    uses: ./.github/workflows/chrome-web-store.yml
+    with:
+      tag: ${{ github.ref_name }}
+    permissions:
+      contents: read
+      id-token: write

@@ -4,7 +4,7 @@
   "name": "Chromanche",
   "short_name": "Chromanche",
   "version": "0.14.0",
-  "description": "Lets a local MCP server drive your logged-in Chrome from an MCP-capable client. Loopback-only. No telemetry.",
+  "description": "Let your local AI agent (OpenCode, Claude Code, Codex…) work in your logged-in Chrome. Loopback-only, no telemetry.",
   "author": "Marco Bazzani",
   "homepage_url": "https://github.com/marcobazzani/Chromanche",
   "permissions": [

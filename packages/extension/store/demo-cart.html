@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Your cart — Trailhead Outfitters</title>
+    <style>
+      * { box-sizing: border-box; }
+      body { margin: 0; font: 15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; color: #1f2a2e; background: #f4f1ea; }
+      header { display: flex; align-items: center; gap: 28px; padding: 18px 40px; background: #1d3b35; color: #f4f1ea; }
+      header .logo { font-weight: 800; font-size: 20px; letter-spacing: 0.3px; }
+      header nav { display: flex; gap: 20px; font-size: 14px; opacity: 0.85; }
+      header .account { margin-left: auto; font-size: 14px; opacity: 0.85; }
+      main { max-width: 760px; margin: 34px auto; padding: 0 32px; }
+      h1 { margin: 0 0 18px; font-size: 28px; }
+      .card { background: #fff; border-radius: 12px; box-shadow: 0 1px 3px rgba(0,0,0,.08); padding: 6px 24px; }
+      .line { display: grid; grid-template-columns: 64px 1fr auto auto; gap: 16px; align-items: center; padding: 16px 0; border-bottom: 1px solid #eee7da; }
+      .line:last-child { border-bottom: 0; }
+      .thumb { width: 64px; height: 64px; border-radius: 10px; }
+      .socks { background: linear-gradient(135deg, #b7704a, #e0a774); }
+      .cap { background: linear-gradient(135deg, #2f6f62, #79b39f); }
+      .name { font-weight: 600; }
+      .meta { color: #6b7478; font-size: 13px; }
+      .qty { color: #6b7478; }
+      .price { font-weight: 600; min-width: 72px; text-align: right; }
+      .summary { margin-top: 18px; padding: 18px 24px; }
+      .row { display: flex; justify-content: space-between; padding: 5px 0; }
+      .row.discount { color: #2f6f62; }
+      .row.total { font-size: 20px; font-weight: 800; border-top: 1px solid #eee7da; margin-top: 8px; padding-top: 12px; }
+      button.checkout { margin-top: 18px; width: 100%; padding: 14px; border: 0; border-radius: 10px; background: #d9822b; color: #fff; font-size: 16px; font-weight: 700; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <span class="logo">⛰ Trailhead Outfitters</span>
+      <nav><span>Hiking</span><span>Running</span><span>Camp</span><span>Sale</span></nav>
+      <span class="account">Hi, Marco · Member</span>
+    </header>
+    <main>
+      <h1>Your cart</h1>
+      <section class="card">
+        <div class="line">
+          <div class="thumb socks"></div>
+          <div><div class="name">Merino hiking socks</div><div class="meta">Rust · Size M</div></div>
+          <div class="qty">3 × €12.99</div>
+          <div class="price">€38.97</div>
+        </div>
+        <div class="line">
+          <div class="thumb cap"></div>
+          <div><div class="name">Trail running cap</div><div class="meta">Pine · One size</div></div>
+          <div class="qty">1 × €24.50</div>
+          <div class="price">€24.50</div>
+        </div>
+      </section>
+      <section class="card summary">
+        <div class="row"><span>Subtotal</span><span>€63.47</span></div>
+        <div class="row discount"><span>Member discount (15%)</span><span id="discount">−€9.53</span></div>
+        <div class="row"><span>Shipping</span><span>Free</span></div>
+        <div class="row total"><span>Total</span><span id="total">€53.94</span></div>
+        <button class="checkout" type="button">Checkout</button>
+      </section>
+    </main>
+  </body>
+</html>

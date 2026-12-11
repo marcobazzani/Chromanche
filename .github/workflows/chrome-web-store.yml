@@ -1,0 +1,62 @@
+name: Chrome Web Store
+# Uploads a release's store package and submits it for review (Chrome Web
+# Store API v2). Called by the Release workflow for stable tags; can also be
+# run by hand: Actions → Chrome Web Store → Run workflow, "Use workflow from"
+# the release tag (the chrome-web-store environment only deploys v* tags).
+#
+# Keyless: GitHub's OIDC token is exchanged through Workload Identity
+# Federation for a short-lived token of the publisher's service account. The
+# IDs live in repository variables; nothing secret is stored here. Setup:
+# docs/chrome-web-store.md.
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+      dry-run:
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Only check access and report what would be uploaded
+        type: boolean
+        default: true
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: chrome-web-store
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: fetch the store package from the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$TAG" --pattern "chromanche-extension-${TAG}-chrome-web-store.zip"
+
+      - id: google
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/chromewebstore
+          create_credentials_file: false
+          export_environment_variables: false
+
+      - name: upload and submit for review
+        env:
+          CWS_ACCESS_TOKEN: ${{ steps.google.outputs.access_token }}
+          CWS_PUBLISHER_ID: ${{ vars.CWS_PUBLISHER_ID }}
+          CWS_EXTENSION_ID: ${{ vars.CWS_EXTENSION_ID }}
+          # Unset: approved versions go live at once. STAGED_PUBLISH: they wait for a click in the dashboard.
+          CWS_PUBLISH_TYPE: ${{ vars.CWS_PUBLISH_TYPE }}
+          DRY_RUN: ${{ inputs.dry-run && '--dry-run' || '' }}
+        run: node scripts/chrome-web-store.mjs publish "chromanche-extension-${TAG}-chrome-web-store.zip" $DRY_RUN
