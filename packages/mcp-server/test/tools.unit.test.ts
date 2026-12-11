@@ -78,11 +78,14 @@ describe("tool adapters", () => {
     expect(calls.map((c) => c.method)).toEqual(["session.claim", "page.navigate"]);
   });
 
-  it("fails fast when bridge has no extension", async () => {
+  it("fails fast when bridge has no extension, pointing at the Chrome Web Store page", async () => {
     const { bridge } = fakeBridge();
     (bridge as any).isConnected = () => false;
     const tools = buildTools(bridge);
     await expect(tools.tabs_list.handler({})).rejects.toThrow(/extension/i);
+    await expect(tools.tabs_list.handler({})).rejects.toThrow(
+      "install the Chromanche Chrome extension (https://chromewebstore.google.com/detail/chromanche/bgpheimgaccicccalceommkncnhagmmd)",
+    );
   });
 
   it("appends the configured pairing help (WSL) to the no-extension error", async () => {

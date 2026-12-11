@@ -7,6 +7,12 @@ the manifest `key`, which pins the unpacked extension's ID) and the
 the Chrome Web Store API v2. Google reviews it (usually a few days for this
 extension's permissions) and publishes it to users when approved.
 
+The listing is **unlisted**: it doesn't show up in store search, only
+through its link,
+https://chromewebstore.google.com/detail/chromanche/bgpheimgaccicccalceommkncnhagmmd
+(item `bgpheimgaccicccalceommkncnhagmmd`), which the installer, the READMEs
+and the MCP server's "no extension connected" error point to.
+
 ```
 git tag v0.16.0 → Release: E2E gate → GitHub release (+ …-chrome-web-store.zip)
                                     → Chrome Web Store: upload + submit for review

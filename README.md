@@ -54,9 +54,9 @@ One command — downloads the latest release, registers the MCP server with supp
 curl -fsSL https://raw.githubusercontent.com/marcobazzani/Chromanche/main/scripts/install.sh | bash
 ```
 
-Then load the extension as unpacked. No token paste — pairing happens automatically the first time your MCP client launches the server.
+Then add the extension to Chrome from the [Chrome Web Store](https://chromewebstore.google.com/detail/chromanche/bgpheimgaccicccalceommkncnhagmmd) (unlisted — this link is the way in), or load the installer's copy unpacked; use one or the other in a Chrome profile, not both. No token paste — pairing happens automatically the first time your MCP client launches the server. The dev channel (`install-dev.sh`) builds aren't on the store: load those unpacked.
 
-**Windows (agent in WSL, Chrome on Windows):** run the installer inside WSL. It registers the MCP server with the CLIs installed in WSL and copies the extension to `%USERPROFILE%\.chromanche\extension`; load that folder in Chrome. Automatic pairing is off under WSL (WSL and Chrome on Windows often see different timezones), so pair once by hand: click the Chromanche toolbar icon, open Settings (⚙) → **Advanced — override pairing** and enter port `48765` and the token the installer printed (it's also in `~/.chromanche/token` inside WSL; it stays the same across re-installs). The server still binds `127.0.0.1` only; Chrome reaches it through WSL2's localhost forwarding (on by default) or mirrored networking.
+**Windows (agent in WSL, Chrome on Windows):** run the installer inside WSL. It registers the MCP server with the CLIs installed in WSL; add the extension from the Chrome Web Store link above (or load the copy the installer puts in `%USERPROFILE%\.chromanche\extension`). Automatic pairing is off under WSL (WSL and Chrome on Windows often see different timezones), so pair once by hand: click the Chromanche toolbar icon, open Settings (⚙) → **Advanced — override pairing** and enter port `48765` and the token the installer printed (it's also in `~/.chromanche/token` inside WSL; it stays the same across re-installs). The server still binds `127.0.0.1` only; Chrome reaches it through WSL2's localhost forwarding (on by default) or mirrored networking.
 
 - **Nothing connects?** Tools return the pairing steps while no extension is connected. Check that the side panel's Settings say port `48765` and the token matches `cat ~/.chromanche/token`, then that `Test-NetConnection 127.0.0.1 -Port 48765` succeeds in PowerShell (if not, check `localhostForwarding` in `%UserProfile%\.wslconfig`).
 - **Chromium inside WSL (WSLg) instead?** Same pairing steps, in that browser's Chromanche side panel.
@@ -72,4 +72,4 @@ curl -fsSL https://raw.githubusercontent.com/marcobazzani/Chromanche/main/script
 
 - Side-panel chat works with OpenCode 2.x sessions only; other MCP clients appear there as browser-only. Permission prompts OpenCode raises while working from a panel message still have to be answered in OpenCode (the panel shows that it's waiting).
 - The overlay cannot inject into `chrome://` pages, the Chrome Web Store, or sites with particularly aggressive CSP — the tab group badge and an orange toolbar dot still appear, but the border does not.
-- The Chrome Web Store listing is in review; until it's live, load the extension unpacked as the installer explains.
+- The Chrome Web Store listing is unlisted (reachable only through the link above) and goes live once Google's review approves it; until then, load the extension unpacked as the installer explains.

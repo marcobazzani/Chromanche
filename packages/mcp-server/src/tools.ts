@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  CHROME_WEB_STORE_URL,
   TabsListParamsSchema,
   TabsCreateParamsSchema,
   TabsCloseParamsSchema,
@@ -109,7 +110,7 @@ function text(value: unknown): ToolResult {
 export function assertConnected(bridge: Pick<BridgeServer, "isConnected">, help?: string) {
   if (!bridge.isConnected()) {
     throw new Error(
-      "no extension connected — install and enable the Chromanche Chrome extension on at least one Chrome profile" +
+      `no extension connected — install the Chromanche Chrome extension (${CHROME_WEB_STORE_URL}) and enable it on at least one Chrome profile` +
         (help ? `\n\n${help}` : ""),
     );
   }

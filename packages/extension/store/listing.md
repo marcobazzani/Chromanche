@@ -100,5 +100,9 @@ local server — see `PRIVACY.md`.
 ## Distribution tab
 
 - **Payments:** free
-- **Visibility:** public
+- **Visibility:** unlisted — only reachable through
+  https://chromewebstore.google.com/detail/chromanche/bgpheimgaccicccalceommkncnhagmmd
+  (the installer, the READMEs and the MCP server's "no extension connected"
+  error link to it; the URL lives in `packages/shared/src/links.ts` and
+  `scripts/install.sh`)
 - **Regions:** all

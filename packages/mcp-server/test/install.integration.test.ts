@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as zlib from "node:zlib";
+import { CHROME_WEB_STORE_URL } from "@chromanche/shared";
 
 /**
  * Drives scripts/install.sh against a throwaway $HOME with the download path
@@ -535,6 +536,31 @@ describe("install.sh MCP client summary", () => {
     const { stderr } = runCapture();
 
     expect(stderr).toContain("No MCP client was found, so Chromanche isn't registered anywhere yet.");
+  });
+});
+
+describe("install.sh extension steps", () => {
+  it("stable: points at the Chrome Web Store listing, with the unpacked copy as the alternative", () => {
+    writeFakeCommand("claude");
+
+    const { stdout } = runCapture();
+
+    // The same link the MCP server's "no extension connected" error gives.
+    expect(stdout).toContain(`  1. Add Chromanche to Chrome from the Chrome Web Store:\n       ${CHROME_WEB_STORE_URL}\n`);
+    expect(stdout).toContain(`select:\n       ${join(home, ".chromanche", "extension")}\n     Use one of the two in a Chrome profile, not both.\n`);
+    expect(stdout).toContain("  2. Pin the Chromanche toolbar icon");
+    expect(stdout).toContain("  3. Start a registered MCP client");
+  });
+
+  it("dev: the dev build is loaded unpacked (it isn't on the store)", () => {
+    writeFakeCommand("claude");
+
+    const { stdout } = runCapture({ CHROMANCHE_CHANNEL: "dev" });
+
+    expect(stdout).toContain(`  3. Click "Load unpacked" and select:\n       ${join(home, ".chromanche", "extension")}\n`);
+    expect(stdout).toContain("If you installed Chromanche\n     from there, turn that copy off while you use this one.");
+    expect(stdout).not.toContain(CHROME_WEB_STORE_URL);
+    expect(stdout).toContain("  5. Start a registered MCP client");
   });
 });
 

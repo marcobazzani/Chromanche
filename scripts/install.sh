@@ -19,6 +19,9 @@
 set -euo pipefail
 
 REPO="marcobazzani/Chromanche"
+# The extension's Chrome Web Store page (unlisted: reachable only through this
+# link). Keep in sync with packages/shared/src/links.ts — a test checks it.
+CHROME_WEB_STORE_URL="https://chromewebstore.google.com/detail/chromanche/bgpheimgaccicccalceommkncnhagmmd"
 CHANNEL="${CHROMANCHE_CHANNEL:-stable}"
 case "$CHANNEL" in
   stable|dev) ;;
@@ -542,22 +545,22 @@ if [ "$IS_WSL" = "1" ]; then
 fi
 
 # Printed directly (not captured with $(...)): bash 3.2 misparses quotes in
-# heredocs inside command substitutions.
+# heredocs inside command substitutions. Step numbers continue from $1.
 _pair_steps() {
   if [ "$IS_WSL" = "1" ]; then
     cat <<EOF
-  5. Pair the extension (needed once under WSL): click the Chromanche
+  $1. Pair the extension (needed once under WSL): click the Chromanche
      icon, open Settings (⚙) → "Advanced — override pairing", enter
        Port:   ${WSL_PORT}
        Token:  ${WSL_TOKEN}
      and click "Save override". The token is kept in ${TOKEN_FILE}
      and stays the same when you re-run this installer.
-  6. Start a registered MCP client (see above) and try:
+  $(($1 + 1)). Start a registered MCP client (see above) and try:
        "open https://example.com in a new tab and tell me the title"
 EOF
   else
     cat <<EOF
-  5. Start a registered MCP client (see above) and try:
+  $1. Start a registered MCP client (see above) and try:
        "open https://example.com in a new tab and tell me the title"
 
   Pairing is automatic — the extension and MCP server derive a matching
@@ -565,6 +568,34 @@ EOF
   need to override (port conflict, multi-user workstation), set
   CHROMANCHE_TOKEN / CHROMANCHE_PORT on the server and paste matching
   values in the extension's Settings (⚙) → Advanced section.
+EOF
+  fi
+}
+
+# Stable installs get the extension from the Chrome Web Store (the unpacked
+# copy stays as the alternative); dev builds aren't on the store. Either
+# way, one copy per Chrome profile: the store and unpacked builds have
+# different extension IDs, so both would connect as separate profiles.
+_extension_steps() {
+  if [ "$CHANNEL" = "dev" ]; then
+    cat <<EOF
+  1. Open chrome://extensions
+  2. Enable "Developer mode" (top-right toggle)
+  3. Click "Load unpacked" and select:
+       ${LOAD_DIR}
+     Dev builds aren't on the Chrome Web Store. If you installed Chromanche
+     from there, turn that copy off while you use this one.
+  4. Pin the Chromanche toolbar icon (puzzle-piece menu → pin)
+EOF
+  else
+    cat <<EOF
+  1. Add Chromanche to Chrome from the Chrome Web Store:
+       ${CHROME_WEB_STORE_URL}
+     Or load it unpacked instead: chrome://extensions → enable
+     "Developer mode" → "Load unpacked" → select:
+       ${LOAD_DIR}
+     Use one of the two in a Chrome profile, not both.
+  2. Pin the Chromanche toolbar icon (puzzle-piece menu → pin)
 EOF
   fi
 }
@@ -583,13 +614,9 @@ ${CLIENTS_SUMMARY}
 
   Next steps:
 
-  1. Open chrome://extensions
-  2. Enable "Developer mode" (top-right toggle)
-  3. Click "Load unpacked" and select:
-       ${LOAD_DIR}
-  4. Pin the Chromanche toolbar icon (puzzle-piece menu → pin)
 EOF
-_pair_steps
+_extension_steps
+if [ "$CHANNEL" = "dev" ]; then _pair_steps 5; else _pair_steps 3; fi
 echo
 
 if [ "$OPENCODE_STATUS" = "manual" ]; then
