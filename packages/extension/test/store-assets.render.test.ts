@@ -222,7 +222,7 @@ describeAssets("Chrome Web Store listing images", () => {
       font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;
       background:radial-gradient(circle at 20% 30%,#1c8a86 0%,#0f5c5f 55%,#0b3f44 100%);color:#fff">${body}</body>`;
     const logo = (size: number) =>
-      `<img src="data:image/png;base64,${icon}" style="width:${size}px;height:${size}px;border-radius:50%;box-shadow:0 0 0 6px rgba(255,255,255,.12),0 10px 30px rgba(0,0,0,.35)">`;
+      `<img src="data:image/png;base64,${icon}" style="width:${size}px;height:${size}px;filter:drop-shadow(0 0 6px rgba(255,255,255,.18)) drop-shadow(0 10px 24px rgba(0,0,0,.35))">`;
 
     await canvas.setViewportSize({ width: 440, height: 280 });
     await canvas.setContent(

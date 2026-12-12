@@ -163,6 +163,31 @@ describeE2E("side panel: chat with OpenCode sessions in real Chromium", () => {
     expect(info.permissions).toEqual(["tabs", "tabGroups", "scripting", "debugger", "storage", "alarms", "downloads", "sidePanel"]);
   }, 20_000);
 
+  it("the icons are round: transparent corners, solid emblem, at every size Chrome uses", async () => {
+    const manifest = await sw.evaluate(() => {
+      const m = chrome.runtime.getManifest() as { icons?: Record<string, string>; action?: { default_icon?: Record<string, string> } };
+      return { icons: m.icons, action: m.action?.default_icon };
+    });
+    expect(manifest.icons).toEqual({ "16": "icons/icon-16.png", "32": "icons/icon-32.png", "48": "icons/icon-48.png", "128": "icons/icon-128.png" });
+    expect(manifest.action).toEqual({ "16": "icons/icon-16.png", "32": "icons/icon-32.png" });
+    for (const [size, path] of Object.entries(manifest.icons!)) {
+      const px = await panel.evaluate(async (src) => {
+        const img = new Image();
+        img.src = src;
+        await img.decode();
+        const c = document.createElement("canvas");
+        c.width = img.naturalWidth;
+        c.height = img.naturalHeight;
+        const ctx = c.getContext("2d")!;
+        ctx.drawImage(img, 0, 0);
+        const alpha = (x: number, y: number) => ctx.getImageData(x, y, 1, 1).data[3];
+        const n = img.naturalWidth;
+        return { width: n, height: img.naturalHeight, corners: [alpha(0, 0), alpha(n - 1, 0), alpha(0, n - 1), alpha(n - 1, n - 1)], centre: alpha(n >> 1, n >> 1) };
+      }, `chrome-extension://${extId}/${path}`);
+      expect(px, `icon ${size}`).toEqual({ width: Number(size), height: Number(size), corners: [0, 0, 0, 0], centre: 255 });
+    }
+  }, 20_000);
+
   it("lists this folder's OpenCode sessions, and Claude Code as a browser-only agent", async () => {
     await panel.waitForSelector('#conn[data-status="authed"]', { timeout: 10_000 });
     await waitUntil(async () => (await sessionOptions(panel)).some((o) => o.startsWith("Claude Code · ")), "both agents in the picker");
