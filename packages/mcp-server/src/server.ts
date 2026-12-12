@@ -6,7 +6,7 @@ import type { BridgeServer } from "./bridge.js";
 import { buildTools } from "./tools.js";
 
 export const SERVER_NAME = "chromanche";
-export const SERVER_VERSION = "0.15.0";
+export const SERVER_VERSION = "0.16.0";
 
 export interface McpServerDeps {
   bridge: BridgeServer;
