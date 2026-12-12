@@ -74,6 +74,20 @@ export function readZipManifest(zipPath) {
 
 /* ---------------- store status ---------------- */
 
+/**
+ * The store can't take this version yet — another one is still in review.
+ * Not a failure of the release: the CLI exits with DEFERRED_EXIT_CODE and the
+ * workflow turns that into a warning.
+ */
+export class DeferredError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "DeferredError";
+  }
+}
+
+export const DEFERRED_EXIT_CODE = 3;
+
 export function compareVersions(a, b) {
   const pa = a.split(".").map(Number);
   const pb = b.split(".").map(Number);
@@ -91,8 +105,8 @@ function versionsOf(revision) {
 /**
  * What to do with `version` given the item's fetchStatus: skip when the store
  * already has it published or submitted (so re-running a release is
- * harmless), refuse when it has something newer or another version still in
- * review, upload otherwise.
+ * harmless), defer while another version is in review, refuse when it has
+ * something newer or the item was taken down, upload otherwise.
  */
 export function decide(status, version) {
   if (status?.takenDown) {
@@ -112,7 +126,7 @@ export function decide(status, version) {
   if (submitted?.state === "PENDING_REVIEW" || submitted?.state === "STAGED") {
     const what = submitted.state === "STAGED" ? "is approved and staged" : "is waiting for review";
     return {
-      action: "refuse",
+      action: "defer",
       reason: `${submittedVersions.join(", ") || "another version"} ${what}; publish or cancel it in the developer dashboard, then re-run`,
     };
   }
@@ -213,6 +227,7 @@ export async function publishRelease({
     return { action: "skipped", reason: decision.reason };
   }
   if (decision.action === "refuse") throw new Error(`Not uploading ${version}: ${decision.reason}.`);
+  if (decision.action === "defer") throw new DeferredError(`Not uploading ${version} yet: ${decision.reason}.`);
   if (dryRun) {
     log(`Dry run: would upload ${version}${submit ? " and submit it for review" : ""}.`);
     return { action: "dry-run" };
@@ -227,7 +242,7 @@ export async function publishRelease({
     // fetchStatus doesn't always report a submission made in the dashboard
     // (the item's first one never shows), so this is where it surfaces.
     if (/in review/i.test(err.message)) {
-      throw new Error(
+      throw new DeferredError(
         `the store is still reviewing a submission of this item, so it can't take ${version} yet; nothing was uploaded. ` +
           "Re-run this job once the review is over (or after cancelling it in the developer dashboard)",
       );

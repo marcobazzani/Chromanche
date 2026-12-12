@@ -201,10 +201,10 @@ describe("chrome-web-store.mjs publish (against a fake Chrome Web Store API)", (
     expect(JSON.parse(requests.at(-1)!.body.toString())).toEqual({ publishType: "STAGED_PUBLISH" });
   });
 
-  it("an item still in review: says so, uploads nothing more, submits nothing", async () => {
+  it("an item still in review: says so, uploads nothing more, submits nothing, and exits 3 (deferred, not failed)", async () => {
     inReview = true;
     const r = await run(["publish", await storeZip()], env());
-    expect(r.code).toBe(1);
+    expect(r.code).toBe(3);
     expect(r.stderr).toContain("the store is still reviewing a submission of this item, so it can't take 1.2.3 yet; nothing was uploaded.");
     expect(requests.map((q) => q.method)).toEqual(["GET", "POST"]);
     expect(requests.some((q) => q.path.endsWith(":publish"))).toBe(false);

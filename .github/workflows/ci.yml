@@ -32,9 +32,13 @@ jobs:
 
   dev-assets:
     # The rolling dev channel (scripts/install-dev.sh) follows pushes to main
-    # and develop, whichever came last.
+    # and develop, whichever came last. One at a time: pushing both branches
+    # at once would otherwise race on the release's assets.
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')
     needs: test
+    concurrency:
+      group: dev-latest
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -79,16 +83,15 @@ jobs:
         run: |
           git tag -f dev-latest "$SHA"
           git push -f origin dev-latest
-          if gh release view dev-latest >/dev/null 2>&1; then
+          if ! gh release view dev-latest >/dev/null 2>&1; then
+            gh release create dev-latest --title "dev-latest" --notes "Rolling dev build for ${SHA}." --prerelease
+          fi
+          # GitHub's upload API fails now and then; don't fail the build for it.
+          for attempt in 1 2 3; do
             gh release upload dev-latest \
               chromanche-extension-dev-latest.zip \
               chromanche-mcp-server-dev-latest.tgz \
-              --clobber
-          else
-            gh release create dev-latest \
-              chromanche-extension-dev-latest.zip \
-              chromanche-mcp-server-dev-latest.tgz \
-              --title "dev-latest" \
-              --notes "Rolling dev build for ${SHA}." \
-              --prerelease
-          fi
+              --clobber && break
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep $((attempt * 10))
+          done

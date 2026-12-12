@@ -59,4 +59,18 @@ jobs:
           # Unset: approved versions go live at once. STAGED_PUBLISH: they wait for a click in the dashboard.
           CWS_PUBLISH_TYPE: ${{ vars.CWS_PUBLISH_TYPE }}
           DRY_RUN: ${{ inputs.dry-run && '--dry-run' || '' }}
-        run: node scripts/chrome-web-store.mjs publish "chromanche-extension-${TAG}-chrome-web-store.zip" $DRY_RUN
+        # Exit 3: the store is still reviewing an earlier version. The release
+        # itself is fine, so that's a warning, not a failure: re-run this job
+        # once the review is over.
+        run: |
+          set +e
+          node scripts/chrome-web-store.mjs publish "chromanche-extension-${TAG}-chrome-web-store.zip" $DRY_RUN
+          code=$?
+          if [ "$code" -eq 3 ]; then
+            msg="${TAG} wasn't submitted: the Chrome Web Store is still reviewing an earlier version. Re-run this job once that review is over."
+            echo "::warning title=Chrome Web Store::${msg}"
+            echo "### Chrome Web Store: waiting" >> "$GITHUB_STEP_SUMMARY"
+            echo "${msg}" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          exit "$code"

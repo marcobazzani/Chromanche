@@ -8,13 +8,14 @@
 //   node scripts/chrome-web-store.mjs publish <store.zip> [--dry-run] [--no-submit]
 //       Upload the package and submit it for review, unless the store already
 //       has that version. --dry-run only checks; --no-submit uploads a draft.
+//       Exits 3 when the store is still reviewing another version (try later).
 //
 // publish/status read CWS_ACCESS_TOKEN (scope .../auth/chromewebstore),
 // CWS_PUBLISHER_ID and CWS_EXTENSION_ID; CWS_PUBLISH_TYPE=STAGED_PUBLISH holds
 // an approved version until it's published from the dashboard.
 
 import { basename } from "node:path";
-import { ChromeWebStore, packageForStore, publishRelease, readZipManifest } from "./lib/chrome-web-store.mjs";
+import { ChromeWebStore, DEFERRED_EXIT_CODE, DeferredError, packageForStore, publishRelease, readZipManifest } from "./lib/chrome-web-store.mjs";
 
 function store() {
   const env = process.env;
@@ -69,5 +70,6 @@ async function main(argv) {
 
 main(process.argv.slice(2)).catch((err) => {
   console.error(`chrome-web-store: ${err.message}`);
-  process.exit(1);
+  // Another version still in review: nothing wrong with this one, it just has to wait.
+  process.exit(err instanceof DeferredError ? DEFERRED_EXIT_CODE : 1);
 });

@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 // Release helper for the Chrome Web Store. Plain .mjs, no types — vitest
 // transpiles and runs it directly.
 // @ts-expect-error — no type declarations for the .mjs helper
-import { ChromeWebStore, checkApiBase, compareVersions, decide, publishRelease, storeManifest, validateStoreManifest } from "../../../scripts/lib/chrome-web-store.mjs";
+import { ChromeWebStore, checkApiBase, compareVersions, decide, DeferredError, publishRelease, storeManifest, validateStoreManifest } from "../../../scripts/lib/chrome-web-store.mjs";
 
 const ITEM = "abcdefghijklmnopabcdefghijklmnop";
 const PUBLISHER = "1b2c3d4e-0000-4000-8000-123456789abc";
@@ -73,17 +73,17 @@ describe("what to do with a release, given the store's status", () => {
     expect(decide(status({ submittedItemRevisionStatus: revision("CANCELLED", "0.15.0") }), "0.15.1")).toEqual({ action: "upload" });
   });
 
-  it("refuses an older version, a pending review of another version, and a taken-down item", () => {
+  it("defers while another version is in review; refuses an older version and a taken-down item", () => {
     expect(decide(status({ publishedItemRevisionStatus: revision("PUBLISHED", "0.16.0") }), "0.15.0")).toEqual({
       action: "refuse",
       reason: "the store already has 0.16.0, newer than 0.15.0",
     });
     expect(decide(status({ submittedItemRevisionStatus: revision("PENDING_REVIEW", "0.15.0") }), "0.15.1")).toMatchObject({
-      action: "refuse",
+      action: "defer",
       reason: expect.stringMatching(/^0\.15\.0 is waiting for review; publish or cancel it in the developer dashboard/),
     });
     expect(decide(status({ submittedItemRevisionStatus: revision("STAGED", "0.15.0") }), "0.15.1")).toMatchObject({
-      action: "refuse",
+      action: "defer",
       reason: expect.stringMatching(/is approved and staged/),
     });
     expect(decide(status({ takenDown: true }), "0.15.0")).toMatchObject({ action: "refuse" });
@@ -181,13 +181,23 @@ describe("publishing a release", () => {
     expect(other.publish).not.toHaveBeenCalled();
   });
 
-  it("explains an item the store is still reviewing (fetchStatus doesn't always show it)", async () => {
+  it("explains an item the store is still reviewing (fetchStatus doesn't always show it) as deferred, not failed", async () => {
     const store = fakeStore([status()]);
     store.upload.mockRejectedValue(new Error("Chrome Web Store upload failed (HTTP 400): You may not edit or publish an item that is in review."));
-    await expect(publishRelease({ store, zipPath, version: "0.15.1", log: () => {} })).rejects.toThrow(
+    const run = publishRelease({ store, zipPath, version: "0.15.1", log: () => {} });
+    await expect(run).rejects.toBeInstanceOf(DeferredError);
+    await expect(run).rejects.toThrow(
       /^the store is still reviewing a submission of this item, so it can't take 0\.15\.1 yet; nothing was uploaded\. Re-run this job once the review is over/,
     );
     expect(store.publish).not.toHaveBeenCalled();
+    // Reported by fetchStatus: deferred before uploading anything.
+    const pending = fakeStore([status({ submittedItemRevisionStatus: revision("PENDING_REVIEW", "0.15.0") })]);
+    await expect(publishRelease({ store: pending, zipPath, version: "0.15.1", log: () => {} })).rejects.toBeInstanceOf(DeferredError);
+    expect(pending.upload).not.toHaveBeenCalled();
+    // Other upload errors stay failures.
+    const broken = fakeStore([status()]);
+    broken.upload.mockRejectedValue(new Error("Chrome Web Store upload failed (HTTP 400): Manifest is invalid"));
+    await expect(publishRelease({ store: broken, zipPath, version: "0.15.1", log: () => {} })).rejects.not.toBeInstanceOf(DeferredError);
   });
 
   it("skips what the store already has, refuses what it can't take, and a dry run changes nothing", async () => {

@@ -28,16 +28,16 @@ Prerelease tags (`v0.16.0-rc.1`) stop at the GitHub release.
 2. The `chrome-web-store` job reads the item's status first:
    - the version is already submitted or published → nothing to do (re-running
      a release is harmless);
-   - another version is still waiting for review, or the store has a newer
-     one → it stops and says so (cancel or publish that one in the dashboard,
-     then re-run the job);
+   - another version is still waiting for review → it uploads nothing and
+     ends with a warning ("wasn't submitted: … still reviewing an earlier
+     version"); the release itself is fine. Re-run the job once that review
+     is over (or cancel the review in the dashboard first);
+   - the store has a newer version, or took the item down → it fails and says so;
    - otherwise it uploads the package and submits it for review.
 
    The status API doesn't report every pending review (a submission made in
    the dashboard never shows up), so a review in progress can also surface
-   at upload time: the job then fails with "the store is still reviewing a
-   submission of this item", having changed nothing. Re-run it once the
-   review is over.
+   at upload time, with the same warning.
 3. Watch the review in the [developer dashboard](https://chrome.google.com/webstore/devconsole).
    A rejection email names the policy; fix it, bump the version, tag again.
 
