@@ -888,6 +888,14 @@ export const NetworkGetRequestResultSchema = z.object({
  * Other MCP clients connected to Chromanche (Claude Code, Codex, …) are
  * listed too: they drive the browser as usual, but can't be chatted with —
  * MCP gives a server no way to start an idle agent's turn.
+ *
+ * Versions: the extension (Chrome Web Store, updated by Chrome) and the MCP
+ * server (updated by the installer) can be on different versions. Requests
+ * are strict; results and events drop fields they don't know, so a newer hub
+ * never breaks an older panel. New data comes in new methods and events, or
+ * behind a request flag (chat.getMessages `detail`) — never as new fields in
+ * shapes older panels parse strictly. chat.hubInfo says what a hub supports;
+ * a hub older than it answers "method not found".
  */
 export const ChatSessionKindSchema = z.enum(["opencode", "agent"]);
 export type ChatSessionKind = z.infer<typeof ChatSessionKindSchema>;
@@ -895,7 +903,7 @@ export type ChatSessionKind = z.infer<typeof ChatSessionKindSchema>;
 /**
  *  - idle / busy:  the OpenCode session's run state
  *  - retrying:     OpenCode is retrying a failed model call
- *  - waiting:      OpenCode is waiting for the user to answer a permission prompt (in OpenCode)
+ *  - waiting:      OpenCode is waiting for the user: a question or a permission request
  *  - unsupported:  another MCP client — browser control works, chat doesn't
  */
 export const ChatSessionStateSchema = z.enum(["idle", "busy", "retrying", "waiting", "unsupported"]);
@@ -911,11 +919,47 @@ export const ChatSessionInfoSchema = z.object({
   /** The OpenCode session's folder, or the other agent's working directory. */
   directory: z.string().optional(),
   updatedAt: z.number(),
-}).strict();
+});
 export type ChatSessionInfo = z.infer<typeof ChatSessionInfoSchema>;
 
-export const ChatMessageRoleSchema = z.enum(["user", "assistant"]);
+/** "notice": a line about the run itself — model or agent switched, a run that failed or was stopped. */
+export const ChatMessageRoleSchema = z.enum(["user", "assistant", "notice"]);
 export type ChatMessageRole = z.infer<typeof ChatMessageRoleSchema>;
+
+export const ChatToolStatusSchema = z.enum(["pending", "running", "completed", "error"]);
+export type ChatToolStatus = z.infer<typeof ChatToolStatusSchema>;
+
+/** One piece of an assistant step, in the order OpenCode produced them. Long text is capped. */
+export const ChatPartSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("text"), text: z.string() }),
+  z.object({
+    type: z.literal("reasoning"),
+    text: z.string(),
+    /** Still being written. */
+    streaming: z.boolean().optional(),
+    /** Cut to fit; the whole text is in OpenCode. */
+    truncated: z.boolean().optional(),
+  }),
+  z.object({
+    type: z.literal("tool"),
+    callId: z.string().min(1),
+    name: z.string(),
+    status: ChatToolStatusSchema,
+    /** One line about the call: the command, the file, the URL… */
+    title: z.string().optional(),
+    /** The call's input as JSON. */
+    input: z.string().optional(),
+    /** What the tool returned. */
+    output: z.string().optional(),
+    /** Why it failed. */
+    error: z.string().optional(),
+    /** Input or output was cut to fit. */
+    truncated: z.boolean().optional(),
+  }),
+  /** The step ended in an error (e.g. the provider refused the response). */
+  z.object({ type: z.literal("error"), message: z.string() }),
+]);
+export type ChatPart = z.infer<typeof ChatPartSchema>;
 
 export const ChatMessageSchema = z.object({
   messageId: z.string().min(1),
@@ -927,7 +971,11 @@ export const ChatMessageSchema = z.object({
   activity: z.boolean().optional(),
   /** The assistant is still writing this message. */
   streaming: z.boolean().optional(),
-}).strict();
+  /** With chat.getMessages `detail`: the step's reasoning, tool calls, text and errors, in order. */
+  parts: z.array(ChatPartSchema).optional(),
+  /** Notices: error for a run that failed. */
+  tone: z.enum(["info", "error"]).optional(),
+});
 export type ChatMessage = z.infer<typeof ChatMessageSchema>;
 
 /** Whether the hub can reach OpenCode's local service, and where OpenCode uses Chromanche. */
@@ -937,8 +985,108 @@ export const OpenCodeStatusSchema = z.object({
   message: z.string().optional(),
   /** Folders where OpenCode has Chromanche connected — where "+ New" can start a session. */
   directories: z.array(z.string()),
-}).strict();
+});
 export type OpenCodeStatus = z.infer<typeof OpenCodeStatusSchema>;
+
+/* Questions the agent asks (OpenCode forms: its `question` tool and others). */
+
+export const ChatFormValueSchema = z.union([z.string(), z.number(), z.boolean(), z.array(z.string())]);
+export type ChatFormValue = z.infer<typeof ChatFormValueSchema>;
+
+export const ChatFormOptionSchema = z.object({
+  value: z.string(),
+  label: z.string(),
+  description: z.string().optional(),
+});
+export type ChatFormOption = z.infer<typeof ChatFormOptionSchema>;
+
+export const ChatFormFieldSchema = z.object({
+  key: z.string().min(1),
+  /** string (with options: pick one) · multiselect · boolean · number · integer · external (a step done on a web page) */
+  type: z.enum(["string", "number", "integer", "boolean", "multiselect", "external"]),
+  title: z.string().optional(),
+  description: z.string().optional(),
+  required: z.boolean().optional(),
+  /** Not shown; its default is sent as the answer. */
+  hidden: z.boolean().optional(),
+  options: z.array(ChatFormOptionSchema).optional(),
+  /** The user may type their own answer besides the options. */
+  custom: z.boolean().optional(),
+  placeholder: z.string().optional(),
+  default: ChatFormValueSchema.optional(),
+  minimum: z.number().optional(),
+  maximum: z.number().optional(),
+  minItems: z.number().int().min(0).optional(),
+  maxItems: z.number().int().min(0).optional(),
+  /** external: where the user completes this step. */
+  url: z.string().optional(),
+  /** Shown only while the other answers match. */
+  when: z.array(z.object({
+    key: z.string(),
+    op: z.enum(["eq", "neq"]),
+    value: z.union([z.string(), z.number(), z.boolean()]),
+  })).optional(),
+});
+export type ChatFormField = z.infer<typeof ChatFormFieldSchema>;
+
+export const ChatFormSchema = z.object({
+  formId: z.string().min(1),
+  title: z.string(),
+  fields: z.array(ChatFormFieldSchema),
+});
+export type ChatForm = z.infer<typeof ChatFormSchema>;
+
+/** Something OpenCode needs the user's permission for before going on. */
+export const ChatPermissionSchema = z.object({
+  requestId: z.string().min(1),
+  /** What it wants to do: "bash", "edit", "webfetch"… */
+  action: z.string(),
+  /** What it applies to: the command, the files, the URL… */
+  resources: z.array(z.string()),
+  message: z.string().optional(),
+});
+export type ChatPermission = z.infer<typeof ChatPermissionSchema>;
+
+/** once: just this time · always: remember it (as in OpenCode) · reject */
+export const ChatPermissionDecisionSchema = z.enum(["once", "always", "reject"]);
+export type ChatPermissionDecision = z.infer<typeof ChatPermissionDecisionSchema>;
+
+export const ChatModelRefSchema = z.object({
+  providerId: z.string().min(1),
+  modelId: z.string().min(1),
+  /** e.g. "high", "max" — the model's reasoning effort; none: the model's default. */
+  variant: z.string().min(1).optional(),
+});
+export type ChatModelRef = z.infer<typeof ChatModelRefSchema>;
+
+export const ChatModelSchema = z.object({
+  providerId: z.string().min(1),
+  modelId: z.string().min(1),
+  name: z.string(),
+  variants: z.array(z.string()),
+});
+export type ChatModel = z.infer<typeof ChatModelSchema>;
+
+export const ChatProviderSchema = z.object({
+  providerId: z.string().min(1),
+  name: z.string(),
+});
+export type ChatProvider = z.infer<typeof ChatProviderSchema>;
+
+/** A session's model and what it's waiting for the user on. */
+export const ChatSessionDetailsSchema = z.object({
+  model: ChatModelRefSchema.optional(),
+  modelName: z.string().optional(),
+  /** OpenCode agent ("build", "plan", …). */
+  agent: z.string().optional(),
+  forms: z.array(ChatFormSchema),
+  permissions: z.array(ChatPermissionSchema),
+});
+export type ChatSessionDetails = z.infer<typeof ChatSessionDetailsSchema>;
+
+/** What chat.hubInfo can report; the panel hides what its hub doesn't offer. */
+export const HUB_FEATURES = ["details", "questions", "permissions", "models"] as const;
+export type HubFeature = (typeof HUB_FEATURES)[number];
 
 /*
  * Extension → hub requests (the reverse direction of METHODS): the side panel
@@ -946,20 +1094,30 @@ export type OpenCodeStatus = z.infer<typeof OpenCodeStatusSchema>;
  * same authenticated WebSocket. The hub pushes changes back as
  * {type: "event"} frames (ServerEventSchema).
  */
+export const HubChatHubInfoParamsSchema = z.object({}).strict();
+export const HubChatHubInfoResultSchema = z.object({
+  /** The MCP server's version. */
+  version: z.string(),
+  /** HUB_FEATURES it supports (names it doesn't know are ignored by the panel). */
+  features: z.array(z.string()),
+});
+
 export const HubChatListSessionsParamsSchema = z.object({}).strict();
 export const HubChatListSessionsResultSchema = z.object({
   sessions: z.array(ChatSessionInfoSchema),
   opencode: OpenCodeStatusSchema,
-}).strict();
+});
 
 export const HubChatGetMessagesParamsSchema = z.object({
   sessionId: z.string().min(1),
   /** Most recent messages to return. */
   limit: z.number().int().positive().max(300).default(80),
+  /** Include `parts` (reasoning, tool calls, errors) and notices. Needs the "details" feature. */
+  detail: z.boolean().default(false),
 }).strict();
 export const HubChatGetMessagesResultSchema = z.object({
   messages: z.array(ChatMessageSchema),
-}).strict();
+});
 
 export const HubChatSendMessageParamsSchema = z.object({
   sessionId: z.string().min(1),
@@ -968,7 +1126,7 @@ export const HubChatSendMessageParamsSchema = z.object({
 export const HubChatSendMessageResultSchema = z.object({
   /** Id of the user message in the OpenCode session. */
   messageId: z.string().min(1),
-}).strict();
+});
 
 export const HubChatCreateSessionParamsSchema = z.object({
   /** One of OpenCodeStatus.directories. */
@@ -976,22 +1134,73 @@ export const HubChatCreateSessionParamsSchema = z.object({
 }).strict();
 export const HubChatCreateSessionResultSchema = z.object({
   session: ChatSessionInfoSchema,
-}).strict();
+});
 
 export const HubChatStopParamsSchema = z.object({
   sessionId: z.string().min(1),
 }).strict();
 export const HubChatStopResultSchema = z.object({
   stopped: z.boolean(),
+});
+
+const HubOkResultSchema = z.object({ ok: z.literal(true) });
+
+export const HubChatGetSessionParamsSchema = z.object({
+  sessionId: z.string().min(1),
 }).strict();
+export const HubChatGetSessionResultSchema = ChatSessionDetailsSchema;
+
+export const HubChatReplyFormParamsSchema = z.object({
+  sessionId: z.string().min(1),
+  formId: z.string().min(1),
+  /** field key → value */
+  answer: z.record(ChatFormValueSchema),
+}).strict();
+export const HubChatReplyFormResultSchema = HubOkResultSchema;
+
+export const HubChatCancelFormParamsSchema = z.object({
+  sessionId: z.string().min(1),
+  formId: z.string().min(1),
+}).strict();
+export const HubChatCancelFormResultSchema = HubOkResultSchema;
+
+export const HubChatReplyPermissionParamsSchema = z.object({
+  sessionId: z.string().min(1),
+  requestId: z.string().min(1),
+  decision: ChatPermissionDecisionSchema,
+  /** Told to the agent with a rejection. */
+  message: z.string().max(2_000).optional(),
+}).strict();
+export const HubChatReplyPermissionResultSchema = HubOkResultSchema;
+
+export const HubChatListModelsParamsSchema = z.object({
+  sessionId: z.string().min(1),
+}).strict();
+export const HubChatListModelsResultSchema = z.object({
+  models: z.array(ChatModelSchema),
+  providers: z.array(ChatProviderSchema),
+});
+
+export const HubChatSetModelParamsSchema = z.object({
+  sessionId: z.string().min(1),
+  model: ChatModelRefSchema.strict(),
+}).strict();
+export const HubChatSetModelResultSchema = HubOkResultSchema;
 
 /** Every method the hub (leader MCP server) implements for connected extensions. */
 export const HUB_METHODS = {
-  "chat.listSessions":  { params: HubChatListSessionsParamsSchema,  result: HubChatListSessionsResultSchema },
-  "chat.getMessages":   { params: HubChatGetMessagesParamsSchema,   result: HubChatGetMessagesResultSchema },
-  "chat.sendMessage":   { params: HubChatSendMessageParamsSchema,   result: HubChatSendMessageResultSchema },
-  "chat.createSession": { params: HubChatCreateSessionParamsSchema, result: HubChatCreateSessionResultSchema },
-  "chat.stop":          { params: HubChatStopParamsSchema,          result: HubChatStopResultSchema },
+  "chat.hubInfo":         { params: HubChatHubInfoParamsSchema,         result: HubChatHubInfoResultSchema },
+  "chat.listSessions":    { params: HubChatListSessionsParamsSchema,    result: HubChatListSessionsResultSchema },
+  "chat.getMessages":     { params: HubChatGetMessagesParamsSchema,     result: HubChatGetMessagesResultSchema },
+  "chat.sendMessage":     { params: HubChatSendMessageParamsSchema,     result: HubChatSendMessageResultSchema },
+  "chat.createSession":   { params: HubChatCreateSessionParamsSchema,   result: HubChatCreateSessionResultSchema },
+  "chat.stop":            { params: HubChatStopParamsSchema,            result: HubChatStopResultSchema },
+  "chat.getSession":      { params: HubChatGetSessionParamsSchema,      result: HubChatGetSessionResultSchema },
+  "chat.replyForm":       { params: HubChatReplyFormParamsSchema,       result: HubChatReplyFormResultSchema },
+  "chat.cancelForm":      { params: HubChatCancelFormParamsSchema,      result: HubChatCancelFormResultSchema },
+  "chat.replyPermission": { params: HubChatReplyPermissionParamsSchema, result: HubChatReplyPermissionResultSchema },
+  "chat.listModels":      { params: HubChatListModelsParamsSchema,      result: HubChatListModelsResultSchema },
+  "chat.setModel":        { params: HubChatSetModelParamsSchema,        result: HubChatSetModelResultSchema },
 } as const;
 export type HubMethodName = keyof typeof HUB_METHODS;
 export type HubMethodParams<M extends HubMethodName> = z.input<(typeof HUB_METHODS)[M]["params"]>;
@@ -1004,20 +1213,29 @@ export const ChatSessionsEventSchema = z.object({
   data: z.object({
     sessions: z.array(ChatSessionInfoSchema),
     opencode: OpenCodeStatusSchema,
-  }).strict(),
-}).strict();
+  }),
+});
+
+const ChatStreamDataSchema = z.object({
+  sessionId: z.string().min(1),
+  messageId: z.string().min(1),
+  ordinal: z.number().int().min(0),
+  delta: z.string(),
+});
 
 /** Live text of an assistant message as it's written (part `ordinal` of message `messageId`). */
 export const ChatDeltaEventSchema = z.object({
   type: z.literal("event"),
   event: z.literal("chat.delta"),
-  data: z.object({
-    sessionId: z.string().min(1),
-    messageId: z.string().min(1),
-    ordinal: z.number().int().min(0),
-    delta: z.string(),
-  }).strict(),
-}).strict();
+  data: ChatStreamDataSchema,
+});
+
+/** Live reasoning, like chat.delta. */
+export const ChatReasoningEventSchema = z.object({
+  type: z.literal("event"),
+  event: z.literal("chat.reasoning"),
+  data: ChatStreamDataSchema,
+});
 
 /** A session's transcript changed — re-fetch it with chat.getMessages if it's on screen. */
 export const ChatUpdatedEventSchema = z.object({
@@ -1025,13 +1243,24 @@ export const ChatUpdatedEventSchema = z.object({
   event: z.literal("chat.updated"),
   data: z.object({
     sessionId: z.string().min(1),
-  }).strict(),
-}).strict();
+  }),
+});
+
+/** A session's model, questions or permission requests changed — re-fetch chat.getSession. */
+export const ChatSessionEventSchema = z.object({
+  type: z.literal("event"),
+  event: z.literal("chat.session"),
+  data: z.object({
+    sessionId: z.string().min(1),
+  }),
+});
 
 export const ServerEventSchema = z.discriminatedUnion("event", [
   ChatSessionsEventSchema,
   ChatDeltaEventSchema,
+  ChatReasoningEventSchema,
   ChatUpdatedEventSchema,
+  ChatSessionEventSchema,
 ]);
 export type ServerEvent = z.infer<typeof ServerEventSchema>;
 export type ServerEventName = ServerEvent["event"];

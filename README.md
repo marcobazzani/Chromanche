@@ -35,9 +35,13 @@ Every interactive tool auto-claims its target tab: the tab is put into a distinc
 
 Click the Chromanche toolbar icon to open its side panel. It lists the [OpenCode](https://opencode.ai) sessions of every folder where OpenCode runs Chromanche, with their history, and lets you type to one from the browser: the message goes straight into the session (the TUI shows it live), the agent starts at once — or, if it's busy, picks it up before its next step — and its reply streams back into the panel. **Stop** interrupts a running session, **＋** starts a new one in that folder. Nothing polls and the agent calls no extra tools: the panel talks to OpenCode's own local service (`127.0.0.1`, found through `~/.local/state/opencode/service.json`) through the Chromanche MCP server.
 
+As in the TUI, the transcript shows the agent's reasoning and every tool call — click one to see its input and output, or why it failed — plus model switches and runs that failed or were stopped. When the agent stops to ask you something (its `question` tool) or needs permission (to run a command, edit a file…), the panel shows it and you answer there: pick an option or type your own, **Allow once** / **Always allow** / **Reject**. The model chip under the message box switches the session's model and reasoning effort, from the models OpenCode has for that folder.
+
 Other MCP clients connected to Chromanche (Claude Code, Codex, Copilot CLI, …) are listed as **browser only**: they drive the browser exactly as before, but can't be chatted with — MCP gives a server no way to start an idle agent's turn, and only OpenCode exposes one.
 
 What you type goes to the OpenCode session and from there to whichever LLM backend it uses — the same as typing in its terminal. Chromanche keeps no chat history of its own.
+
+The extension (updated by Chrome) and the MCP server (updated by the installer) can be on different versions: an older server still chats, without the reasoning, tool details, questions, permissions and model switching; re-run the installer to get them.
 
 ## Requirements
 
@@ -70,6 +74,6 @@ curl -fsSL https://raw.githubusercontent.com/marcobazzani/Chromanche/main/script
 
 ## Known limitations
 
-- Side-panel chat works with OpenCode 2.x sessions only; other MCP clients appear there as browser-only. Permission prompts OpenCode raises while working from a panel message still have to be answered in OpenCode (the panel shows that it's waiting).
+- Side-panel chat works with OpenCode 2.x sessions only; other MCP clients appear there as browser-only.
 - The overlay cannot inject into `chrome://` pages, the Chrome Web Store, or sites with particularly aggressive CSP — the tab group badge and an orange toolbar dot still appear, but the border does not.
 - The Chrome Web Store listing is unlisted (reachable only through the link above) and goes live once Google's review approves it; until then, load the extension unpacked as the installer explains.

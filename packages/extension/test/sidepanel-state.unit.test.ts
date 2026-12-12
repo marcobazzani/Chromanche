@@ -4,9 +4,12 @@ import {
   bannerFor,
   canSend,
   connectionLabel,
+  filterModels,
   groupSessions,
+  hasFeature,
   initialPanelState,
   mergeTranscript,
+  modelLabel,
   pickDefaultSession,
   reduce,
   sessionOptionLabel,
@@ -161,10 +164,82 @@ describe("live transcript updates (newest messages merged into what's shown)", (
   });
 });
 
+describe("steps in detail: live reasoning and text folded into the step's parts", () => {
+  it("streams reasoning, then text, into a step the transcript already has", () => {
+    let s = authed([oc({ sessionId: "ses_a" })], OK, "ses_a");
+    s = reduce(s, { type: "features", features: ["details", "questions", "models"] });
+    expect(hasFeature(s, "details")).toBe(true);
+    expect(hasFeature(s, "permissions")).toBe(false);
+    s = reduce(s, {
+      type: "messages",
+      sessionId: "ses_a",
+      messages: [
+        msg({ messageId: "a1", role: "assistant", text: "", streaming: true, parts: [{ type: "reasoning", text: "Let", streaming: true }, { type: "tool", callId: "c1", name: "read", status: "completed", title: "cart.ts" }] }),
+      ],
+    });
+    s = reduce(s, { type: "reasoning", sessionId: "ses_a", messageId: "a1", ordinal: 0, delta: "Let me check the cart.", at: 2 });
+    s = reduce(s, { type: "delta", sessionId: "ses_a", messageId: "a1", ordinal: 2, delta: "It rounds per line.", at: 3 });
+    const [a1] = visibleMessages(s, "ses_a");
+    expect(a1!.parts).toEqual([
+      { type: "reasoning", text: "Let me check the cart.", streaming: true },
+      { type: "tool", callId: "c1", name: "read", status: "completed", title: "cart.ts" },
+      { type: "text", text: "It rounds per line." },
+    ]);
+    expect(a1!.text).toBe("It rounds per line.");
+    // The finished step from OpenCode replaces both live buffers.
+    s = reduce(s, { type: "messages", sessionId: "ses_a", messages: [msg({ messageId: "a1", role: "assistant", text: "Done", parts: [{ type: "text", text: "Done" }] })] });
+    expect(s.live.a1).toBeUndefined();
+    expect(s.liveReasoning.a1).toBeUndefined();
+  });
+
+  it("a step only streaming so far shows its reasoning before its text", () => {
+    let s = authed([oc({ sessionId: "ses_a" })], OK, "ses_a");
+    s = reduce(s, { type: "reasoning", sessionId: "ses_a", messageId: "r1", ordinal: 0, delta: "Hmm", at: 5 });
+    s = reduce(s, { type: "delta", sessionId: "ses_a", messageId: "r1", ordinal: 1, delta: "Answer", at: 6 });
+    expect(visibleMessages(s, "ses_a")).toEqual([
+      { messageId: "r1", sessionId: "ses_a", role: "assistant", text: "Answer", createdAt: 5, streaming: true, parts: [{ type: "reasoning", text: "Hmm", streaming: true }, { type: "text", text: "Answer" }] },
+    ]);
+  });
+
+  it("keeps details per session, dropping those of sessions that left", () => {
+    let s = authed([oc({ sessionId: "a" }), oc({ sessionId: "b" })], OK, "a");
+    s = reduce(s, { type: "details", sessionId: "b", details: { forms: [], permissions: [{ requestId: "p", action: "bash", resources: [] }] } });
+    expect(s.details.b?.permissions).toHaveLength(1);
+    s = reduce(s, { type: "sessions", sessions: [oc({ sessionId: "a" })], opencode: OK });
+    expect(s.details.b).toBeUndefined();
+  });
+});
+
+describe("model picker", () => {
+  const providers = [{ providerId: "amazon-bedrock", name: "Generali LLM Gateway (Bedrock)" }, { providerId: "openai", name: "OpenAI" }];
+  const models = [
+    { providerId: "amazon-bedrock", modelId: "eu.anthropic.claude-opus-5-5", name: "Claude Opus 5.5 (EU)", variants: ["high", "max"] },
+    { providerId: "amazon-bedrock", modelId: "eu.anthropic.claude-sonnet-5-5", name: "Claude Sonnet 5.5 (EU)", variants: [] },
+    { providerId: "openai", modelId: "gpt-6.3-astra", name: "GPT-6.3 Astra", variants: ["low", "high"] },
+  ];
+
+  it("filters on every word across name, id and provider, grouped by provider", () => {
+    expect(filterModels(models, providers, "").groups.map((g) => [g.provider, g.models.length])).toEqual([
+      ["Generali LLM Gateway (Bedrock)", 2],
+      ["OpenAI", 1],
+    ]);
+    expect(filterModels(models, providers, "opus").groups.flatMap((g) => g.models.map((m) => m.modelId))).toEqual(["eu.anthropic.claude-opus-5-5"]);
+    expect(filterModels(models, providers, "bedrock sonnet").groups.flatMap((g) => g.models.map((m) => m.name))).toEqual(["Claude Sonnet 5.5 (EU)"]);
+    expect(filterModels(models, providers, "gemini").groups).toEqual([]);
+    expect(filterModels(models, providers, "", 1)).toMatchObject({ more: 2, groups: [{ models: [{ modelId: "eu.anthropic.claude-opus-5-5" }] }] });
+  });
+
+  it("labels the current model with its effort", () => {
+    expect(modelLabel(undefined)).toBe("Model");
+    expect(modelLabel({ forms: [], permissions: [], model: { providerId: "openai", modelId: "gpt-6.3-astra" } })).toBe("gpt-6.3-astra");
+    expect(modelLabel({ forms: [], permissions: [], model: { providerId: "x", modelId: "y", variant: "max" }, modelName: "Claude Opus" })).toBe("Claude Opus · max");
+  });
+});
+
 describe("side panel labels, groups and banners", () => {
   it("labels sessions with their state and unseen replies", () => {
     expect(sessionOptionLabel(oc({ sessionId: "a", state: "busy" }))).toBe("Fix the cart — working…");
-    expect(sessionOptionLabel(oc({ sessionId: "a", state: "waiting" }), 2)).toBe("Fix the cart — needs your approval · 2 new");
+    expect(sessionOptionLabel(oc({ sessionId: "a", state: "waiting" }), 2)).toBe("Fix the cart — waiting for you · 2 new");
     expect(sessionOptionLabel(agent({ sessionId: "mcp-1" }))).toBe("Claude Code · api — browser only");
   });
 
@@ -210,10 +285,14 @@ describe("side panel labels, groups and banners", () => {
     expect(bannerFor(authed([], OK))!.text).toMatch(/click ＋ to start one/);
   });
 
-  it("shows working / retrying with a Stop button, and permission prompts", () => {
+  it("shows working / retrying with a Stop button, and what OpenCode is waiting for", () => {
     expect(bannerFor(authed([oc({ sessionId: "a", state: "busy" })]))).toMatchObject({ tone: "busy", action: { id: "stop", label: "Stop" } });
     expect(bannerFor(authed([oc({ sessionId: "a", state: "retrying" })]))).toMatchObject({ action: { id: "stop" } });
-    expect(bannerFor(authed([oc({ sessionId: "a", state: "waiting" })]))).toMatchObject({ tone: "warn", text: expect.stringMatching(/approve a permission request/) });
+    const waiting = authed([oc({ sessionId: "a", state: "waiting" })]);
+    // A hub that can't show the question: answer it in OpenCode.
+    expect(bannerFor(waiting)).toEqual({ tone: "warn", text: "OpenCode is waiting for you to answer it in OpenCode." });
+    const asked = reduce(waiting, { type: "details", sessionId: "a", details: { forms: [{ formId: "f", title: "Q", fields: [] }], permissions: [] } });
+    expect(bannerFor(asked)).toEqual({ tone: "warn", text: "OpenCode is waiting for your answer — see below." });
     expect(bannerFor(authed([oc({ sessionId: "a" })]))).toBeNull();
   });
 });

@@ -49,11 +49,24 @@
 
     <main id="messages" class="messages" role="log" aria-live="polite" aria-label="Messages"></main>
 
+    <section id="interaction" class="interaction" aria-label="OpenCode is waiting for you" hidden></section>
+
+    <section id="model-menu" class="model-menu" hidden>
+      <input id="model-search" type="search" placeholder="Search models…" aria-label="Search models" autocomplete="off" spellcheck="false" />
+      <div id="model-list" class="model-list" role="listbox" aria-label="Models"></div>
+    </section>
+
     <p id="toast" class="toast" role="alert" hidden></p>
 
     <form id="composer" class="composer">
-      <textarea id="input" rows="2" placeholder="Message OpenCode…" aria-label="Message"></textarea>
-      <button id="send" type="submit">Send</button>
+      <div class="composer-tools">
+        <button id="model" class="chip" type="button" title="Switch model" aria-expanded="false" aria-controls="model-menu" hidden>Model</button>
+        <select id="variant" class="chip" title="Reasoning effort" aria-label="Reasoning effort" hidden></select>
+      </div>
+      <div class="composer-row">
+        <textarea id="input" rows="2" placeholder="Message OpenCode…" aria-label="Message"></textarea>
+        <button id="send" type="submit">Send</button>
+      </div>
     </form>
 
     <script type="module" src="./sidepanel.ts"></script>

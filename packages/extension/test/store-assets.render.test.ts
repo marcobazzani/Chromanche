@@ -90,7 +90,13 @@ describeAssets("Chrome Web Store listing images", () => {
 
     oc = await FakeOpenCode.start();
     const now = Date.now();
-    oc.addSession({ id: "ses_cart", title: "Fix the cart total rounding", directory: shopDir, updated: now });
+    oc.addSession({
+      id: "ses_cart",
+      title: "Fix the cart total rounding",
+      directory: shopDir,
+      updated: now,
+      model: { id: "claude-opus", providerID: "amazon-bedrock", variant: "max" },
+    });
     oc.addSession({ id: "ses_smoke", title: "Add a checkout smoke test", directory: shopDir, updated: now - 3_600_000 });
     oc.addSession({ id: "ses_login", title: "Investigate the flaky login", directory: shopDir, updated: now - 86_400_000 });
     const t = now - 5 * 60_000;
@@ -100,8 +106,24 @@ describeAssets("Chrome Web Store listing images", () => {
       id: "msg_a2",
       time: { created: t + 4_000, completed: t + 9_000 },
       content: [
-        { type: "tool", id: "tool_1", name: "chromanche_page_snapshot" },
-        { type: "tool", id: "tool_2", name: "chromanche_page_eval_js" },
+        { type: "reasoning", text: "The total looks a cent off. I'll read the cart, then compute the 15% member discount per line and on the subtotal.", time: { created: t + 4_000, completed: t + 5_000 } },
+        {
+          type: "tool",
+          id: "tool_1",
+          name: "chromanche_page_snapshot",
+          state: { status: "completed", input: { tabId: 7 }, content: [{ type: "text", text: '- heading "Your cart"\n- text "Total €53.94"' }], metadata: {} },
+        },
+        {
+          type: "tool",
+          id: "tool_2",
+          name: "chromanche_page_eval_js",
+          state: {
+            status: "completed",
+            input: { expression: "[...document.querySelectorAll('.price')].map((e) => e.textContent)" },
+            content: [{ type: "text", text: '["€38.97","€24.50"]' }],
+            metadata: {},
+          },
+        },
       ],
     });
     oc.addMessage("ses_cart", {
@@ -163,7 +185,10 @@ describeAssets("Chrome Web Store listing images", () => {
   });
 
   it("1 — chatting with an OpenCode session while it works on the page", async () => {
-    await panel.waitForSelector(".msg-assistant:not(.activity) .bubble strong", { timeout: 15_000 });
+    await panel.waitForSelector(".msg-assistant .bubble strong", { timeout: 15_000 });
+    await panel.waitForSelector("#model:not([hidden])", { timeout: 15_000 });
+    // Show what a tool call holds.
+    await panel.locator("details.part.tool", { hasText: "chromanche_page_eval_js" }).locator("summary").click();
     await demo.bringToFront();
     await new Promise((r) => setTimeout(r, 600)); // let the overlay's border settle
     const pageShot = await demo.screenshot();
@@ -174,7 +199,11 @@ describeAssets("Chrome Web Store listing images", () => {
   it("2 — a follow-up streams in while the agent is busy (Stop is one click away)", async () => {
     oc.onPrompt = (sessionId) =>
       void oc.reply(sessionId, "On it — moving the rounding into `applyDiscount()` so it runs once on the subtotal, then adding a test with these two items that expects €53.95. I'll re-check this page when the build is ready.", {
-        tools: ["read", "edit"],
+        reasoning: "Fix: discount the subtotal, round once. Then a regression test with the socks and the cap.",
+        tools: [
+          { name: "read", input: { filePath: "src/cart.ts" }, output: "export function applyDiscount(lines, rate) { … }" },
+          { name: "edit", input: { path: "src/cart.ts" }, output: "Edited src/cart.ts" },
+        ],
         chunks: 40,
         delayMs: 250,
       });

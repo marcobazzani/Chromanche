@@ -31,7 +31,7 @@ YOU ALWAYS SEE WHAT IT DOES
 Tabs the agent works in go into an orange "Agent" tab group and get an amber border with an "Agent is using this tab" badge. Chrome also shows its debugging banner while the agent is attached.
 
 CHAT FROM THE SIDE PANEL
-Click the toolbar icon to open the side panel, pick one of your OpenCode sessions and type: the message goes straight into the session, the agent starts, and its reply streams back. Stop it with one click, or start a new session. Other MCP clients show up as browser-only.
+Click the toolbar icon to open the side panel, pick one of your OpenCode sessions and type: the message goes straight into the session, the agent starts, and its reply streams back. As in OpenCode's terminal, you see its reasoning and every tool call (click one for its input and output), answer the questions it asks and the permissions it needs, and switch its model. Stop it with one click, or start a new session. Other MCP clients show up as browser-only.
 
 PRIVATE BY DESIGN
 • The extension only talks to 127.0.0.1, the Chromanche server on your own machine. No servers of ours, no analytics, no telemetry.
@@ -75,7 +75,7 @@ Chromanche lets the user's own AI agent (an MCP client running on their computer
 | `storage` | Stores, locally: the pairing settings the user can override (port and token), a random per-profile id and the label the user gives it, the connection status, and the side panel's last selected session. |
 | `alarms` | A 25-second keep-alive alarm so Chrome doesn't suspend the service worker, and drop the connection to the local server, in the middle of an agent's task. |
 | `downloads` | Lets the agent wait for a file a page downloads during its task (for example an exported report) and tells it the file's name, location and state. |
-| `sidePanel` | The toolbar icon opens the Chromanche side panel: connection status, settings, and chat with the user's OpenCode sessions. |
+| `sidePanel` | The toolbar icon opens the Chromanche side panel: connection status, settings, and chat with the user's OpenCode sessions (their transcript, the questions and permission requests they're waiting on, their model). |
 | Host permission `<all_urls>` | The agent works on whichever website the user asks it to (typically their own logged-in web apps), so the sites can't be known in advance. Scripts are injected and the debugger attached only in tabs the agent is asked to act on, never automatically. |
 
 **Remote code** (the dashboard didn't ask in Dec 2026; kept in case it does

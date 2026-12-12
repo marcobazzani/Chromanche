@@ -1,8 +1,13 @@
 import {
   folderName,
   type ChatMessage,
+  type ChatModel,
+  type ChatPart,
+  type ChatProvider,
+  type ChatSessionDetails,
   type ChatSessionInfo,
   type ChatSessionState,
+  type HubFeature,
   type OpenCodeStatus,
 } from "@chromanche/shared";
 
@@ -13,16 +18,24 @@ import {
 
 export type ConnStatus = "unknown" | "connecting" | "open" | "authed" | "closed" | "badToken";
 
+type LiveBuffer = { sessionId: string; createdAt: number; parts: Record<number, string> };
+
 export interface PanelState {
   connection: ConnStatus;
   sessions: ChatSessionInfo[];
   /** null until the hub answered the first listing. */
   opencode: OpenCodeStatus | null;
+  /** What the hub supports (chat.hubInfo): [] for a hub too old to say; null until it answered. */
+  features: string[] | null;
   selectedId: string | null;
   /** Per session: the transcript as OpenCode last reported it. */
   messages: Record<string, ChatMessage[]>;
   /** Text streamed so far, per assistant message and text part. */
-  live: Record<string, { sessionId: string; createdAt: number; parts: Record<number, string> }>;
+  live: Record<string, LiveBuffer>;
+  /** Reasoning streamed so far, likewise. */
+  liveReasoning: Record<string, LiveBuffer>;
+  /** Per session: its model, and the questions and permission requests it waits on. */
+  details: Record<string, ChatSessionDetails>;
   /** Messages the panel sent that the transcript doesn't show yet. */
   pending: Record<string, ChatMessage[]>;
   /** Replies that arrived for sessions other than the selected one. */
@@ -31,22 +44,32 @@ export interface PanelState {
 
 export type PanelAction =
   | { type: "connection"; status: ConnStatus }
+  | { type: "features"; features: string[] }
   | { type: "sessions"; sessions: ChatSessionInfo[]; opencode: OpenCodeStatus; preferredId?: string | null }
   | { type: "select"; sessionId: string | null }
   | { type: "messages"; sessionId: string; messages: ChatMessage[] }
+  | { type: "details"; sessionId: string; details: ChatSessionDetails }
   | { type: "delta"; sessionId: string; messageId: string; ordinal: number; delta: string; at: number }
+  | { type: "reasoning"; sessionId: string; messageId: string; ordinal: number; delta: string; at: number }
   | { type: "sent"; message: ChatMessage };
 
 export const initialPanelState: PanelState = {
   connection: "unknown",
   sessions: [],
   opencode: null,
+  features: null,
   selectedId: null,
   messages: {},
   live: {},
+  liveReasoning: {},
+  details: {},
   pending: {},
   unseen: {},
 };
+
+export function hasFeature(state: PanelState, feature: HubFeature): boolean {
+  return state.features?.includes(feature) ?? false;
+}
 
 export function toConnStatus(raw: unknown): ConnStatus {
   return raw === "connecting" || raw === "open" || raw === "authed" || raw === "closed" || raw === "badToken"
@@ -76,6 +99,9 @@ export function reduce(state: PanelState, action: PanelAction): PanelState {
     case "connection":
       return { ...state, connection: action.status };
 
+    case "features":
+      return { ...state, features: action.features };
+
     case "sessions": {
       const ids = new Set(action.sessions.map((s) => s.sessionId));
       const selectedId =
@@ -89,6 +115,8 @@ export function reduce(state: PanelState, action: PanelAction): PanelState {
         selectedId,
         messages: pick(state.messages, (id) => ids.has(id)),
         live: pick(state.live, (_id, l) => ids.has(l.sessionId)),
+        liveReasoning: pick(state.liveReasoning, (_id, l) => ids.has(l.sessionId)),
+        details: pick(state.details, (id) => ids.has(id)),
         pending: pick(state.pending, (id) => ids.has(id)),
         unseen: pick(state.unseen, (id) => ids.has(id)),
       };
@@ -109,20 +137,30 @@ export function reduce(state: PanelState, action: PanelAction): PanelState {
         ...state,
         messages: { ...state.messages, [sessionId]: messages },
         live: pick(state.live, (id) => !finished.has(id)),
+        liveReasoning: pick(state.liveReasoning, (id) => !finished.has(id)),
         pending: { ...state.pending, [sessionId]: pending },
       };
     }
 
-    case "delta": {
-      const prev = state.live[action.messageId];
+    case "details":
+      return { ...state, details: { ...state.details, [action.sessionId]: action.details } };
+
+    case "delta":
+    case "reasoning": {
+      const key = action.type === "delta" ? "live" : "liveReasoning";
+      const buffers = state[key];
+      const prev = buffers[action.messageId];
       const parts = { ...(prev?.parts ?? {}) };
       parts[action.ordinal] = (parts[action.ordinal] ?? "") + action.delta;
-      const known = !!prev || (state.messages[action.sessionId] ?? []).some((m) => m.messageId === action.messageId);
+      const known =
+        !!state.live[action.messageId] ||
+        !!state.liveReasoning[action.messageId] ||
+        (state.messages[action.sessionId] ?? []).some((m) => m.messageId === action.messageId);
       const unseen = { ...state.unseen };
       if (!known && action.sessionId !== state.selectedId) unseen[action.sessionId] = (unseen[action.sessionId] ?? 0) + 1;
       return {
         ...state,
-        live: { ...state.live, [action.messageId]: { sessionId: action.sessionId, createdAt: prev?.createdAt ?? action.at, parts } },
+        [key]: { ...buffers, [action.messageId]: { sessionId: action.sessionId, createdAt: prev?.createdAt ?? action.at, parts } },
         unseen,
       };
     }
@@ -149,29 +187,76 @@ export function mergeTranscript(shown: ChatMessage[], newest: ChatMessage[]): Ch
   return [...shown.slice(0, overlap), ...newest];
 }
 
-function liveText(parts: Record<number, string>): string {
+function segments(parts: Record<number, string>): string[] {
   return Object.keys(parts)
     .map(Number)
     .sort((a, b) => a - b)
-    .map((k) => parts[k]!.trim())
+    .map((k) => parts[k]!);
+}
+
+function liveText(parts: Record<number, string>): string {
+  return segments(parts)
+    .map((t) => t.trim())
     .filter(Boolean)
     .join("\n\n");
 }
 
-/** The transcript to draw: OpenCode's, with streamed text and not-yet-confirmed sends merged in. */
+/**
+ * Streamed text or reasoning folded into a step's parts: the n-th streamed
+ * segment of a kind goes to the n-th part of that kind (when it's longer than
+ * what the transcript has), extra ones are appended.
+ */
+function withLive(parts: ChatPart[], kind: "text" | "reasoning", live: LiveBuffer | undefined): ChatPart[] {
+  if (!live) return parts;
+  const out = [...parts];
+  const slots = out.flatMap((p, i) => (p.type === kind ? [i] : []));
+  segments(live.parts).forEach((text, n) => {
+    const at = slots[n];
+    if (at === undefined) {
+      out.push(kind === "reasoning" ? { type: "reasoning", text, streaming: true } : { type: "text", text });
+      return;
+    }
+    const p = out[at] as Extract<ChatPart, { type: "text" | "reasoning" }>;
+    if (text.length > p.text.length) out[at] = p.type === "reasoning" ? { ...p, text, streaming: true } : { ...p, text };
+  });
+  return out;
+}
+
+/** The transcript to draw: OpenCode's, with streamed text and reasoning, and not-yet-confirmed sends merged in. */
 export function visibleMessages(state: PanelState, sessionId: string): ChatMessage[] {
   const base = state.messages[sessionId] ?? [];
   const shown = base.map((m) => {
+    if (!m.streaming) return m;
     const live = state.live[m.messageId];
-    if (!live || !m.streaming) return m;
-    const text = liveText(live.parts);
-    return text.length > m.text.length ? { ...m, text, activity: false } : m;
+    const reasoning = state.liveReasoning[m.messageId];
+    let out = m;
+    if (live) {
+      const text = liveText(live.parts);
+      if (text.length > m.text.length) out = { ...out, text, activity: false };
+    }
+    if (m.parts && (live || reasoning)) out = { ...out, parts: withLive(withLive(m.parts, "reasoning", reasoning), "text", live) };
+    return out;
   });
   const ids = new Set(base.map((m) => m.messageId));
   const extra: ChatMessage[] = [...(state.pending[sessionId] ?? []).filter((m) => !ids.has(m.messageId))];
-  for (const [messageId, live] of Object.entries(state.live)) {
-    if (live.sessionId !== sessionId || ids.has(messageId)) continue;
-    extra.push({ messageId, sessionId, role: "assistant", text: liveText(live.parts), createdAt: live.createdAt, streaming: true });
+  const liveOnly = new Set(
+    [...Object.entries(state.live), ...Object.entries(state.liveReasoning)]
+      .filter(([messageId, l]) => l.sessionId === sessionId && !ids.has(messageId))
+      .map(([messageId]) => messageId),
+  );
+  for (const messageId of liveOnly) {
+    const live = state.live[messageId];
+    const reasoning = state.liveReasoning[messageId];
+    const msg: ChatMessage = {
+      messageId,
+      sessionId,
+      role: "assistant",
+      text: live ? liveText(live.parts) : "",
+      createdAt: Math.min(live?.createdAt ?? Infinity, reasoning?.createdAt ?? Infinity),
+      streaming: true,
+    };
+    if (reasoning) msg.parts = withLive(withLive([], "reasoning", reasoning), "text", live);
+    extra.push(msg);
   }
   return [...shown, ...extra.sort((a, b) => a.createdAt - b.createdAt)];
 }
@@ -190,7 +275,7 @@ const STATE_LABELS: Record<ChatSessionState, string> = {
   idle: "idle",
   busy: "working…",
   retrying: "retrying…",
-  waiting: "needs your approval",
+  waiting: "waiting for you",
   unsupported: "browser only",
 };
 
@@ -288,9 +373,50 @@ export function bannerFor(state: PanelState): Banner | null {
       return { tone: "busy", text: "OpenCode is working… Messages you send now are added to the running task.", action: { id: "stop", label: "Stop" } };
     case "retrying":
       return { tone: "busy", text: "OpenCode is retrying a failed model call…", action: { id: "stop", label: "Stop" } };
-    case "waiting":
-      return { tone: "warn", text: "OpenCode is waiting for you to approve a permission request — answer it in OpenCode." };
+    case "waiting": {
+      const d = state.details[s.sessionId];
+      if (d && (d.forms.length > 0 || d.permissions.length > 0)) {
+        return { tone: "warn", text: "OpenCode is waiting for your answer — see below." };
+      }
+      return { tone: "warn", text: "OpenCode is waiting for you to answer it in OpenCode." };
+    }
     default:
       return null;
   }
+}
+
+/* ---------------- model picker ---------------- */
+
+export interface ModelGroup {
+  provider: string;
+  models: ChatModel[];
+}
+
+/**
+ * Models matching every word of `query` (in their name, id or provider),
+ * grouped by provider, at most `limit` of them.
+ */
+export function filterModels(models: ChatModel[], providers: ChatProvider[], query: string, limit = 80): { groups: ModelGroup[]; more: number } {
+  const names = new Map(providers.map((p) => [p.providerId, p.name] as const));
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const matches = models.filter((m) => {
+    const hay = `${m.name} ${m.modelId} ${names.get(m.providerId) ?? m.providerId}`.toLowerCase();
+    return words.every((w) => hay.includes(w));
+  });
+  const groups: ModelGroup[] = [];
+  for (const m of matches.slice(0, limit)) {
+    const provider = names.get(m.providerId) ?? m.providerId;
+    const g = groups.at(-1);
+    if (g && g.provider === provider) g.models.push(m);
+    else groups.push({ provider, models: [m] });
+  }
+  return { groups, more: Math.max(0, matches.length - limit) };
+}
+
+/** "Claude Opus 5.5 (EU) · max", or the model id until its name is known. */
+export function modelLabel(details: ChatSessionDetails | undefined): string {
+  const m = details?.model;
+  if (!m) return "Model";
+  const name = details.modelName ?? m.modelId;
+  return m.variant ? `${name} · ${m.variant}` : name;
 }

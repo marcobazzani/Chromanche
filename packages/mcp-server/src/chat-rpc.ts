@@ -1,6 +1,7 @@
 import { ZodError, type z } from "zod";
-import { HUB_METHODS, type HubMethodName } from "@chromanche/shared";
+import { HUB_FEATURES, HUB_METHODS, type HubMethodName } from "@chromanche/shared";
 import type { ChatService } from "./chat.js";
+import { SERVER_VERSION } from "./server.js";
 
 /** JSON-RPC error with a code, surfaced as-is in the response to the extension. */
 export class HubRpcError extends Error {
@@ -32,11 +33,30 @@ function describeZodError(err: ZodError): string {
  */
 export function createHubRpcHandler(chat: ChatService): HubRpcHandler {
   const handlers: HubHandlers = {
+    "chat.hubInfo": async () => ({ version: SERVER_VERSION, features: [...HUB_FEATURES] }),
     "chat.listSessions": () => chat.listSessions(),
-    "chat.getMessages": async (p) => ({ messages: await chat.getMessages(p.sessionId, p.limit) }),
+    "chat.getMessages": async (p) => ({ messages: await chat.getMessages(p.sessionId, p.limit, p.detail) }),
     "chat.sendMessage": async (p) => ({ messageId: await chat.sendMessage(p.sessionId, p.text) }),
     "chat.createSession": async (p) => ({ session: await chat.createSession(p.directory) }),
     "chat.stop": async (p) => ({ stopped: await chat.stop(p.sessionId) }),
+    "chat.getSession": (p) => chat.details(p.sessionId),
+    "chat.replyForm": async (p) => {
+      await chat.replyForm(p.sessionId, p.formId, p.answer);
+      return { ok: true as const };
+    },
+    "chat.cancelForm": async (p) => {
+      await chat.cancelForm(p.sessionId, p.formId);
+      return { ok: true as const };
+    },
+    "chat.replyPermission": async (p) => {
+      await chat.replyPermission(p.sessionId, p.requestId, p.decision, p.message);
+      return { ok: true as const };
+    },
+    "chat.listModels": (p) => chat.listModels(p.sessionId),
+    "chat.setModel": async (p) => {
+      await chat.setModel(p.sessionId, p.model);
+      return { ok: true as const };
+    },
   };
 
   return async (method, rawParams) => {

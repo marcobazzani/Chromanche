@@ -55,6 +55,23 @@ import {
   HubChatCreateSessionResultSchema,
   HubChatStopParamsSchema,
   HubChatStopResultSchema,
+  ChatPartSchema,
+  ChatFormFieldSchema,
+  ChatSessionDetailsSchema,
+  HubChatGetSessionResultSchema,
+  HubChatReplyFormParamsSchema,
+  HubChatReplyFormResultSchema,
+  HubChatCancelFormParamsSchema,
+  HubChatCancelFormResultSchema,
+  HubChatReplyPermissionParamsSchema,
+  HubChatReplyPermissionResultSchema,
+  HubChatListModelsParamsSchema,
+  HubChatListModelsResultSchema,
+  HubChatSetModelParamsSchema,
+  HubChatSetModelResultSchema,
+  HubChatHubInfoParamsSchema,
+  HubChatHubInfoResultSchema,
+  HUB_FEATURES,
   ServerEventSchema,
   HUB_METHODS,
   METHODS,
@@ -727,7 +744,8 @@ describe("protocol round-trip", () => {
     ];
     for (const m of msgs) expect(ChatMessageSchema.parse(JSON.parse(JSON.stringify(ChatMessageSchema.parse(m))))).toEqual(m);
     expect(() => ChatMessageSchema.parse({ ...msgs[0], role: "system" })).toThrow();
-    expect(() => ChatMessageSchema.parse({ ...msgs[0], status: "queued" })).toThrow();
+    // Hub → panel shapes drop fields they don't know: a newer hub never breaks an older panel.
+    expect(ChatMessageSchema.parse({ ...msgs[0], status: "queued" })).toEqual(msgs[0]);
   });
 
   it("OpenCode status round-trips each reachability state", () => {
@@ -743,8 +761,11 @@ describe("protocol round-trip", () => {
     const list = { sessions: [ocSession, otherAgent], opencode: status };
     expect(HubChatListSessionsResultSchema.parse(JSON.parse(JSON.stringify(HubChatListSessionsResultSchema.parse(list))))).toEqual(list);
 
-    expect(HubChatGetMessagesParamsSchema.parse({ sessionId: "ses_abc" })).toEqual({ sessionId: "ses_abc", limit: 80 });
+    expect(HubChatGetMessagesParamsSchema.parse({ sessionId: "ses_abc" })).toEqual({ sessionId: "ses_abc", limit: 80, detail: false });
+    expect(HubChatGetMessagesParamsSchema.parse({ sessionId: "ses_abc", limit: 12, detail: true })).toEqual({ sessionId: "ses_abc", limit: 12, detail: true });
     expect(() => HubChatGetMessagesParamsSchema.parse({ sessionId: "ses_abc", limit: 1000 })).toThrow();
+    // Requests stay strict.
+    expect(() => HubChatGetMessagesParamsSchema.parse({ sessionId: "ses_abc", afterSeq: 3 })).toThrow();
     const got = { messages: [{ messageId: "m", sessionId: "ses_abc", role: "user" as const, text: "hi", createdAt: 1 }] };
     expect(HubChatGetMessagesResultSchema.parse(JSON.parse(JSON.stringify(got)))).toEqual(got);
 
@@ -773,12 +794,99 @@ describe("protocol round-trip", () => {
 
   it("HUB_METHODS lists exactly the chat methods, and none collide with extension METHODS", () => {
     expect(Object.keys(HUB_METHODS).sort()).toEqual([
+      "chat.cancelForm",
       "chat.createSession",
       "chat.getMessages",
+      "chat.getSession",
+      "chat.hubInfo",
+      "chat.listModels",
       "chat.listSessions",
+      "chat.replyForm",
+      "chat.replyPermission",
       "chat.sendMessage",
+      "chat.setModel",
       "chat.stop",
     ]);
     for (const name of Object.keys(HUB_METHODS)) expect(Object.keys(METHODS)).not.toContain(name);
+  });
+
+  it("assistant steps carry their reasoning, tool calls, text and errors as parts; notices round-trip", () => {
+    const step = {
+      messageId: "msg_4",
+      sessionId: "ses_abc",
+      role: "assistant" as const,
+      text: "Done.",
+      createdAt: 4,
+      streaming: true,
+      parts: [
+        { type: "reasoning" as const, text: "The total looks off…", streaming: true, truncated: true },
+        { type: "tool" as const, callId: "call_1", name: "shell", status: "completed" as const, title: "pnpm test", input: '{"command":"pnpm test"}', output: "ok", truncated: true },
+        { type: "tool" as const, callId: "call_2", name: "edit", status: "error" as const, error: "oldString not found" },
+        { type: "tool" as const, callId: "call_3", name: "read", status: "running" as const },
+        { type: "text" as const, text: "Done." },
+        { type: "error" as const, message: "Provider blocked the response" },
+      ],
+    };
+    const notice = { messageId: "msg_5", sessionId: "ses_abc", role: "notice" as const, text: "Model: claude-opus · max", createdAt: 5, tone: "info" as const };
+    for (const m of [step, notice]) expect(ChatMessageSchema.parse(JSON.parse(JSON.stringify(ChatMessageSchema.parse(m))))).toEqual(m);
+    expect(() => ChatPartSchema.parse({ type: "tool", callId: "c", name: "x", status: "done" })).toThrow();
+    expect(() => ChatPartSchema.parse({ type: "image", url: "x" })).toThrow();
+  });
+
+  it("session details — model, questions and permission requests — round-trip", () => {
+    const details = {
+      model: { providerId: "amazon-bedrock", modelId: "eu.anthropic.claude-opus-5-5", variant: "max" },
+      modelName: "Claude Opus 5.5 (EU)",
+      agent: "build",
+      forms: [
+        {
+          formId: "frm_1",
+          title: "Where to push",
+          fields: [
+            { key: "target", type: "string" as const, title: "Which branch?", required: true, custom: true, options: [{ value: "main", label: "main", description: "CI publishes dev-latest" }, { value: "develop", label: "develop" }] },
+            { key: "extras", type: "multiselect" as const, options: [{ value: "tag", label: "Tag it" }], minItems: 0, maxItems: 1, default: ["tag"] },
+            { key: "confirm", type: "boolean" as const, default: false, when: [{ key: "target", op: "eq" as const, value: "main" }] },
+            { key: "count", type: "integer" as const, minimum: 1, maximum: 5 },
+            { key: "login", type: "external" as const, url: "https://example.com/oauth" },
+            { key: "internal", type: "string" as const, hidden: true, default: "x" },
+          ],
+        },
+      ],
+      permissions: [{ requestId: "per_1", action: "bash", resources: ["rm -rf build"], message: "Clean the build folder" }],
+    };
+    expect(ChatSessionDetailsSchema.parse(JSON.parse(JSON.stringify(ChatSessionDetailsSchema.parse(details))))).toEqual(details);
+    expect(HubChatGetSessionResultSchema.parse({ forms: [], permissions: [] })).toEqual({ forms: [], permissions: [] });
+    expect(() => ChatFormFieldSchema.parse({ key: "k", type: "date" })).toThrow();
+  });
+
+  it("question / permission / model requests are strict and bounded", () => {
+    const reply = { sessionId: "ses_abc", formId: "frm_1", answer: { target: "main", extras: ["tag"], confirm: true, count: 2 } };
+    expect(HubChatReplyFormParamsSchema.parse(reply)).toEqual(reply);
+    expect(() => HubChatReplyFormParamsSchema.parse({ ...reply, answer: { target: { nested: 1 } } })).toThrow();
+    expect(HubChatCancelFormParamsSchema.parse({ sessionId: "ses_abc", formId: "frm_1" })).toEqual({ sessionId: "ses_abc", formId: "frm_1" });
+    for (const decision of ["once", "always", "reject"] as const) {
+      expect(HubChatReplyPermissionParamsSchema.parse({ sessionId: "ses_abc", requestId: "per_1", decision }).decision).toBe(decision);
+    }
+    expect(() => HubChatReplyPermissionParamsSchema.parse({ sessionId: "ses_abc", requestId: "per_1", decision: "maybe" })).toThrow();
+    expect(() => HubChatReplyPermissionParamsSchema.parse({ sessionId: "ses_abc", requestId: "per_1", decision: "reject", message: "x".repeat(2_001) })).toThrow();
+    const model = { sessionId: "ses_abc", model: { providerId: "openai", modelId: "gpt-6.3-astra", variant: "high" } };
+    expect(HubChatSetModelParamsSchema.parse(model)).toEqual(model);
+    expect(() => HubChatSetModelParamsSchema.parse({ sessionId: "ses_abc", model: { providerId: "openai", modelId: "x", extra: 1 } })).toThrow();
+    expect(HubChatListModelsParamsSchema.parse({ sessionId: "ses_abc" })).toEqual({ sessionId: "ses_abc" });
+    const models = { models: [{ providerId: "openai", modelId: "gpt-6.3-astra", name: "GPT-6.3 Astra", variants: ["low", "high"] }], providers: [{ providerId: "openai", name: "OpenAI" }] };
+    expect(HubChatListModelsResultSchema.parse(JSON.parse(JSON.stringify(models)))).toEqual(models);
+    for (const ok of [HubChatReplyFormResultSchema, HubChatCancelFormResultSchema, HubChatReplyPermissionResultSchema, HubChatSetModelResultSchema]) {
+      expect(ok.parse({ ok: true })).toEqual({ ok: true });
+    }
+    expect(HubChatHubInfoParamsSchema.parse({})).toEqual({});
+    expect(HubChatHubInfoResultSchema.parse({ version: "0.16.0", features: [...HUB_FEATURES, "from-the-future"] }).features).toContain("from-the-future");
+  });
+
+  it("chat.reasoning and chat.session events round-trip", () => {
+    const events = [
+      { type: "event" as const, event: "chat.reasoning" as const, data: { sessionId: "ses_abc", messageId: "msg_3", ordinal: 0, delta: "Let me check" } },
+      { type: "event" as const, event: "chat.session" as const, data: { sessionId: "ses_abc" } },
+    ];
+    for (const ev of events) expect(ServerEventSchema.parse(JSON.parse(JSON.stringify(ServerEventSchema.parse(ev))))).toEqual(ev);
   });
 });

@@ -115,7 +115,13 @@ describeE2E("side panel: chat with OpenCode sessions in real Chromium", () => {
 
     oc = await FakeOpenCode.start();
     oc.addSession({ id: "ses_older", title: "Earlier work", directory: HERE_DIR, updated: Date.now() - 60_000 });
-    oc.addSession({ id: "ses_cart", title: "Fix the cart page", directory: HERE_DIR, updated: Date.now() });
+    oc.addSession({
+      id: "ses_cart",
+      title: "Fix the cart page",
+      directory: HERE_DIR,
+      updated: Date.now(),
+      model: { id: "claude-opus", providerID: "amazon-bedrock", variant: "max" },
+    });
     oc.addSession({ id: "ses_elsewhere", title: "Unrelated folder", directory: "/somewhere/else" });
 
     ctx = await chromium.launchPersistentContext("", {
@@ -198,7 +204,8 @@ describeE2E("side panel: chat with OpenCode sessions in real Chromium", () => {
       code: b.querySelector("code")?.textContent,
     }));
     expect(reply).toEqual({ text: "You have 2 items; the total is off by €0.01 (rounding).", strong: "2", code: "€0.01" });
-    await expect(panel.textContent(".msg.activity")).resolves.toBe("⚙ chromanche_page_snapshot");
+    // The tool step is a row naming the tool (expandable, see below).
+    await expect(panel.textContent(".part.tool .tool-name")).resolves.toBe("chromanche_page_snapshot");
     await waitUntil(async () => !(await panel.isVisible("#banner")), "the working banner to go away");
     // Selecting the session loaded its whole window; live updates fetched only the newest messages.
     const limits = oc.messageFetches.filter((f) => f.sessionId === "ses_cart").map((f) => f.limit);
@@ -221,6 +228,140 @@ describeE2E("side panel: chat with OpenCode sessions in real Chromium", () => {
     await panel.waitForSelector('.msg-user .bubble:has-text("Write something long")', { timeout: 10_000 });
     expect(await panel.$$eval(".msg-user", (els) => els.length)).toBe(2);
   }, 30_000);
+
+  it("tool calls and reasoning expand to show what the agent did, like the TUI", async () => {
+    oc.onPrompt = (sessionId) =>
+      void oc.reply(sessionId, "The discount is rounded per line.", {
+        reasoning: "The total is a cent off; check how the discount is rounded.",
+        tools: [
+          { name: "shell", input: { command: "pnpm test cart" }, output: "1 failing: rounds per line" },
+          { name: "edit", input: { path: "src/cart.ts" }, error: "oldString not found" },
+        ],
+      });
+    await panel.fill("#input", "Find the rounding bug");
+    await panel.press("#input", "Enter");
+    await panel.waitForSelector('.part.tool .tool-title:has-text("pnpm test cart")', { timeout: 15_000 });
+    await panel.waitForSelector('.msg-assistant .bubble:has-text("The discount is rounded per line.")', { timeout: 15_000 });
+
+    const shell = panel.locator("details.part.tool", { hasText: "pnpm test cart" });
+    expect(await shell.getAttribute("data-status")).toBe("completed");
+    expect(await shell.evaluate((d) => (d as HTMLDetailsElement).open)).toBe(false);
+    await shell.locator("summary").click();
+    await expect(shell.locator(".part-pre").allTextContents()).resolves.toEqual([JSON.stringify({ command: "pnpm test cart" }, null, 2), "1 failing: rounds per line"]);
+
+    const failed = panel.locator("details.part.tool", { hasText: "src/cart.ts" });
+    expect(await failed.getAttribute("data-status")).toBe("error");
+    await failed.locator("summary").click();
+    await expect(failed.locator(".part-error").textContent()).resolves.toBe("oldString not found");
+
+    const thought = panel.locator("details.part.reasoning").last();
+    await expect(thought.locator(".preview").textContent()).resolves.toContain("The total is a cent off");
+    await thought.locator("summary").click();
+    await expect(thought.locator(".reasoning-text").textContent()).resolves.toBe("The total is a cent off; check how the discount is rounded.");
+
+    // Rows stay open as the transcript redraws (another update arrives).
+    oc.emit("session.step.ended", { sessionID: "ses_cart", assistantMessageID: "msg_none", finish: "stop" });
+    await new Promise((r) => setTimeout(r, 800));
+    expect(await shell.evaluate((d) => (d as HTMLDetailsElement).open)).toBe(true);
+  }, 60_000);
+
+  it("a question from the agent shows in the panel, and the answer goes to OpenCode", async () => {
+    const form = oc.ask("ses_cart", {
+      title: "Where should I push?",
+      fields: [
+        {
+          key: "target",
+          type: "string",
+          title: "Which branch?",
+          required: true,
+          custom: true,
+          options: [
+            { value: "main", label: "Push to main", description: "CI publishes dev-latest" },
+            { value: "develop", label: "Create develop" },
+          ],
+        },
+      ],
+    });
+    await panel.waitForSelector(".card.question", { timeout: 10_000 });
+    await waitUntil(async () => (await bannerText(panel)).includes("waiting for your answer"), "the waiting banner");
+    const card = panel.locator(".card.question");
+    await expect(card.locator(".card-title").textContent()).resolves.toBe("Where should I push?");
+    await expect(card.locator(".choice-label").allTextContents()).resolves.toEqual(["Push to main", "Create develop", "Other"]);
+    await expect(card.locator(".choice-desc").first().textContent()).resolves.toBe("CI publishes dev-latest");
+
+    // Nothing picked: the panel says so and sends nothing.
+    await card.locator("button.answer").click();
+    await expect(card.locator(".field-error").textContent()).resolves.toBe("Required.");
+    expect(oc.formReplies).toEqual([]);
+
+    await card.locator(".choice", { hasText: "Create develop" }).click();
+    await card.locator("button.answer").click();
+    await waitUntil(async () => oc.formReplies.length === 1, "the answer to reach OpenCode");
+    expect(oc.formReplies).toEqual([{ sessionId: "ses_cart", formId: form.id, answer: { target: "develop" } }]);
+    await waitUntil(async () => !(await panel.isVisible(".card.question")), "the question to go away");
+  }, 30_000);
+
+  it("a permission request shows what it's for, and is answered from the panel", async () => {
+    const req = oc.askPermission("ses_cart", { action: "bash", resources: ["rm -rf build"], message: "Clean the build folder" });
+    await panel.waitForSelector(".card.permission", { timeout: 10_000 });
+    const card = panel.locator(".card.permission");
+    await expect(card.locator(".card-title").textContent()).resolves.toBe("OpenCode asks permission to use bash");
+    await expect(card.locator(".resources code").allTextContents()).resolves.toEqual(["rm -rf build"]);
+    await card.locator('button[data-decision="once"]').click();
+    await waitUntil(async () => oc.permissionReplies.length === 1, "the decision to reach OpenCode");
+    expect(oc.permissionReplies).toEqual([{ sessionId: "ses_cart", requestId: req.id, decision: "once" }]);
+    await waitUntil(async () => !(await panel.isVisible(".card.permission")), "the request to go away");
+  }, 30_000);
+
+  it("the model chip shows the session's model and switches it, keeping a supported effort", async () => {
+    await waitUntil(async () => (await panel.textContent("#model")) === "Claude Opus (EU)", "the current model");
+    await waitUntil(async () => (await panel.isVisible("#variant")) && (await panel.inputValue("#variant")) === "max", "its effort");
+    await expect(panel.$$eval("#variant option", (os) => os.map((o) => o.textContent))).resolves.toEqual(["default effort", "high", "max"]);
+
+    await panel.click("#model");
+    await panel.waitForSelector("#model-menu:not([hidden]) .model-item", { timeout: 10_000 });
+    await expect(panel.$$eval("#model-list .model-group", (gs) => gs.map((g) => g.textContent))).resolves.toEqual(["Generali LLM Gateway (Bedrock)", "OpenAI"]);
+    expect(await panel.$$eval("#model-list .model-name", (ns) => ns.map((n) => n.textContent))).not.toContain("GPT Old"); // deprecated
+    await panel.fill("#model-search", "astra");
+    await expect(panel.$$eval("#model-list .model-name", (ns) => ns.map((n) => n.textContent))).resolves.toEqual(["GPT Astra"]);
+    await panel.click('.model-item[data-model-id="gpt-astra"]');
+    await waitUntil(async () => oc.modelSwitches.length === 1, "the switch to reach OpenCode");
+    // "max" isn't one of GPT Astra's efforts, so the switch drops it.
+    expect(oc.modelSwitches[0]).toEqual({ sessionId: "ses_cart", model: { id: "gpt-astra", providerID: "openai" } });
+    await waitUntil(async () => (await panel.textContent("#model")) === "GPT Astra", "the chip to follow");
+    expect(await panel.isVisible("#model-menu")).toBe(false);
+
+    await panel.selectOption("#variant", "high");
+    await waitUntil(async () => oc.modelSwitches.length === 2, "the effort to reach OpenCode");
+    expect(oc.modelSwitches[1]).toEqual({ sessionId: "ses_cart", model: { id: "gpt-astra", providerID: "openai", variant: "high" } });
+    // The switch shows in the transcript too.
+    await panel.waitForSelector('.notice:has-text("Model: gpt-astra · high")', { timeout: 10_000 });
+  }, 40_000);
+
+  it("keeps the newest messages in view as banners come and go, unless you scrolled up to read", async () => {
+    await panel.setViewportSize({ width: 400, height: 520 });
+    const atBottom = () => panel.$eval("#messages", (b) => b.scrollHeight - b.scrollTop - b.clientHeight <= 2);
+    const scrollable = () => panel.$eval("#messages", (b) => b.scrollHeight > b.clientHeight);
+    try {
+      oc.onPrompt = (sessionId) => void oc.reply(sessionId, "A long answer, written slowly enough to watch.", { chunks: 12, delayMs: 120 });
+      await panel.fill("#input", "One more thing");
+      await panel.press("#input", "Enter");
+      // The working banner shrinks the transcript: the new message must not slip out of view.
+      await waitUntil(async () => (await bannerText(panel)).includes("OpenCode is working"), "the working banner");
+      expect(await scrollable()).toBe(true);
+      await waitUntil(atBottom, "the newest message in view");
+
+      // Reading older messages: updates don't yank the view back down.
+      await panel.$eval("#messages", (b) => {
+        b.scrollTop = 0;
+        b.dispatchEvent(new Event("scroll"));
+      });
+      await waitUntil(async () => !(await panel.isVisible("#banner")), "the reply to finish", 15_000);
+      expect(await panel.$eval("#messages", (b) => b.scrollTop)).toBe(0);
+    } finally {
+      await panel.setViewportSize({ width: 1280, height: 720 });
+    }
+  }, 40_000);
 
   it("other agents can't be chatted with, but keep driving the browser", async () => {
     const claudeId = await panel.$eval("#session", (s) =>

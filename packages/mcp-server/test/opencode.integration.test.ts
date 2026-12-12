@@ -51,6 +51,38 @@ describe("OpenCodeClient against a running (fake) OpenCode service", () => {
     await expect(client.getSession("ses_missing")).rejects.toMatchObject({ kind: "error", status: 404, message: expect.stringMatching(/session not found/) });
   });
 
+  it("reads and answers questions (forms), including cancelling one, over real HTTP", async () => {
+    oc.addSession({ id: "ses_1", directory: "/w/shop" });
+    const form = oc.ask("ses_1", { title: "Pick", fields: [{ key: "q", type: "string", options: [{ value: "a", label: "A" }] }] });
+    expect(await client.forms("ses_1")).toEqual([{ id: form.id, sessionID: "ses_1", title: "Pick", fields: form.fields }]);
+    await expect(client.replyForm("ses_1", form.id, { q: "a" })).resolves.toBeUndefined();
+    expect(oc.formReplies).toEqual([{ sessionId: "ses_1", formId: form.id, answer: { q: "a" } }]);
+    const other = oc.ask("ses_1", { title: "Again", fields: [{ key: "ok", type: "boolean" }] });
+    await expect(client.cancelForm("ses_1", other.id)).resolves.toBeUndefined();
+    expect(oc.formCancels).toEqual([{ sessionId: "ses_1", formId: other.id }]);
+    expect(await client.forms("ses_1")).toEqual([]);
+    await expect(client.cancelForm("ses_1", other.id)).rejects.toMatchObject({ status: 404 });
+  });
+
+  it("reads and answers permission requests", async () => {
+    oc.addSession({ id: "ses_1", directory: "/w/shop" });
+    const req = oc.askPermission("ses_1", { action: "bash", resources: ["npm test"] });
+    expect(await client.permissions("ses_1")).toEqual([{ id: req.id, sessionID: "ses_1", action: "bash", resources: ["npm test"] }]);
+    expect(await client.pendingPermissionIds("ses_1")).toEqual([req.id]);
+    await client.replyPermission("ses_1", req.id, "always");
+    expect(oc.permissionReplies).toEqual([{ sessionId: "ses_1", requestId: req.id, decision: "always" }]);
+  });
+
+  it("lists a folder's models and providers (location[directory]), and switches a session's model", async () => {
+    oc.addSession({ id: "ses_1", directory: "/w/my shop" });
+    expect((await client.models("/w/my shop")).map((m) => m.id)).toContain("gpt-astra");
+    expect((await client.providers("/w/my shop")).map((p) => p.name)).toEqual(["Generali LLM Gateway (Bedrock)", "OpenAI"]);
+    expect(oc.modelListings).toEqual(["/w/my shop", "/w/my shop"]);
+    await client.setModel("ses_1", { id: "gpt-astra", providerID: "openai", variant: "low" });
+    expect(oc.modelSwitches).toEqual([{ sessionId: "ses_1", model: { id: "gpt-astra", providerID: "openai", variant: "low" } }]);
+    expect((await client.getSession("ses_1")).model).toEqual({ id: "gpt-astra", providerID: "openai", variant: "low" });
+  });
+
   it("re-reads service.json when OpenCode restarted with a new password", async () => {
     await client.info();
     (oc as unknown as { password: string }).password = "rotated";

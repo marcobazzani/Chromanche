@@ -281,4 +281,132 @@ describe("side-panel chat with OpenCode end-to-end (hub ↔ fake extension ↔ f
     expect(names.filter((n) => n.startsWith("chat_"))).toEqual([]);
     await expect(opencodeAgent.rpc("prompts/list")).rejects.toThrow();
   });
+
+  it("says what it supports, so newer panels can tell an older hub apart", async () => {
+    const { ext } = await setup();
+    await expect(ext.call("chat.hubInfo", {})).resolves.toEqual({ version: expect.stringMatching(/^\d+\.\d+\.\d+/), features: ["details", "questions", "permissions", "models"] });
+  });
+
+  it("detail transcripts carry reasoning (also streamed live) and tool calls with input and output; plain ones don't", async () => {
+    oc.addSession({ id: "ses_cart", title: "Cart", directory: SHOP });
+    oc.onPrompt = (sessionId) =>
+      void oc.reply(sessionId, "Rounding per line.", {
+        reasoning: "The total is a cent off.",
+        tools: [{ name: "shell", input: { command: "pnpm test" }, output: "1 failed" }, { name: "edit", input: { path: "cart.ts" }, error: "oldString not found" }],
+      });
+    const { ext } = await setup();
+    await ext.call("chat.listSessions", {});
+    await vi.waitFor(() => expect(oc.streamCount).toBe(1));
+    await ext.call("chat.sendMessage", { sessionId: "ses_cart", text: "Why?" });
+    await vi.waitFor(() =>
+      expect(ext.events.find((e) => e.event === "chat.reasoning")).toMatchObject({ data: { sessionId: "ses_cart", ordinal: 0, delta: "The total is a cent off." } }),
+    );
+    await vi.waitFor(async () => {
+      const { messages } = await ext.call("chat.getMessages", { sessionId: "ses_cart", detail: true });
+      expect(messages.map((m: any) => m.role)).toEqual(["user", "assistant", "assistant"]);
+      expect(messages[1].parts).toEqual([
+        { type: "reasoning", text: "The total is a cent off." },
+        { type: "tool", callId: expect.any(String), name: "shell", status: "completed", title: "pnpm test", input: JSON.stringify({ command: "pnpm test" }, null, 2), output: "1 failed" },
+        { type: "tool", callId: expect.any(String), name: "edit", status: "error", title: "cart.ts", input: JSON.stringify({ path: "cart.ts" }, null, 2), error: "oldString not found" },
+      ]);
+      expect(messages[2]).toMatchObject({ text: "Rounding per line.", parts: [{ type: "text", text: "Rounding per line." }] });
+    });
+    // A panel that doesn't ask for detail (an older extension) gets the old shapes.
+    const { messages: plain } = await ext.call("chat.getMessages", { sessionId: "ses_cart" });
+    expect(plain.every((m: any) => m.parts === undefined)).toBe(true);
+    expect(plain[1]).toMatchObject({ activity: true, text: "shell · edit" });
+  });
+
+  it("questions the agent asks reach the panel, and the panel's answer reaches OpenCode", async () => {
+    oc.addSession({ id: "ses_cart", title: "Cart", directory: SHOP });
+    const { ext } = await setup();
+    await ext.call("chat.listSessions", {});
+    await vi.waitFor(() => expect(oc.streamCount).toBe(1));
+
+    const form = oc.ask("ses_cart", {
+      title: "Where to push",
+      fields: [{ key: "target", type: "string", title: "Which branch?", required: true, custom: true, options: [{ value: "main", label: "main", description: "CI publishes it" }, { value: "develop", label: "develop" }] }],
+    });
+    await vi.waitFor(() => expect(lastSessions(ext).find((s) => s.sessionId === "ses_cart")?.state).toBe("waiting"));
+    expect(ext.events.some((e) => e.event === "chat.session" && e.data.sessionId === "ses_cart")).toBe(true);
+    const details = await ext.call("chat.getSession", { sessionId: "ses_cart" });
+    expect(details.forms).toEqual([
+      { formId: form.id, title: "Where to push", fields: [{ key: "target", type: "string", title: "Which branch?", required: true, custom: true, options: [{ value: "main", label: "main", description: "CI publishes it" }, { value: "develop", label: "develop" }] }] },
+    ]);
+
+    await expect(ext.call("chat.replyForm", { sessionId: "ses_cart", formId: form.id, answer: { target: "develop" } })).resolves.toEqual({ ok: true });
+    expect(oc.formReplies).toEqual([{ sessionId: "ses_cart", formId: form.id, answer: { target: "develop" } }]);
+    await vi.waitFor(async () => expect((await ext.call("chat.getSession", { sessionId: "ses_cart" })).forms).toEqual([]));
+
+    // Dismissing one cancels it in OpenCode.
+    const second = oc.ask("ses_cart", { title: "Sure?", fields: [{ key: "ok", type: "boolean" }] });
+    await expect(ext.call("chat.cancelForm", { sessionId: "ses_cart", formId: second.id })).resolves.toEqual({ ok: true });
+    expect(oc.formCancels).toEqual([{ sessionId: "ses_cart", formId: second.id }]);
+    // Answering something that's gone surfaces OpenCode's error.
+    await expect(ext.call("chat.replyForm", { sessionId: "ses_cart", formId: second.id, answer: { ok: true } })).rejects.toThrow(/form not found/);
+  });
+
+  it("permission requests show what they're for, and are answered from the panel", async () => {
+    oc.addSession({ id: "ses_cart", title: "Cart", directory: SHOP });
+    const { ext } = await setup();
+    await ext.call("chat.listSessions", {});
+    await vi.waitFor(() => expect(oc.streamCount).toBe(1));
+    const req = oc.askPermission("ses_cart", { action: "bash", resources: ["rm -rf build"], message: "Clean the build folder" });
+    await vi.waitFor(() => expect(lastSessions(ext).find((s) => s.sessionId === "ses_cart")?.state).toBe("waiting"));
+    expect((await ext.call("chat.getSession", { sessionId: "ses_cart" })).permissions).toEqual([
+      { requestId: req.id, action: "bash", resources: ["rm -rf build"], message: "Clean the build folder" },
+    ]);
+    await expect(ext.call("chat.replyPermission", { sessionId: "ses_cart", requestId: req.id, decision: "reject", message: "not now" })).resolves.toEqual({ ok: true });
+    expect(oc.permissionReplies).toEqual([{ sessionId: "ses_cart", requestId: req.id, decision: "reject", message: "not now" }]);
+    await vi.waitFor(() => expect(ext.events.filter((e) => e.event === "chat.session" && e.data.sessionId === "ses_cart").length).toBeGreaterThanOrEqual(2));
+  });
+
+  it("lists the folder's chat models and switches the session's model", async () => {
+    oc.addSession({ id: "ses_cart", title: "Cart", directory: SHOP, model: { id: "claude-opus", providerID: "amazon-bedrock", variant: "max" } });
+    const { ext } = await setup();
+    await ext.call("chat.listSessions", {});
+    await vi.waitFor(() => expect(oc.streamCount).toBe(1));
+
+    await expect(ext.call("chat.getSession", { sessionId: "ses_cart" })).resolves.toMatchObject({
+      model: { providerId: "amazon-bedrock", modelId: "claude-opus", variant: "max" },
+      modelName: "Claude Opus (EU)",
+      forms: [],
+      permissions: [],
+    });
+    const { models, providers } = await ext.call("chat.listModels", { sessionId: "ses_cart" });
+    expect(models.map((m: any) => `${m.providerId}/${m.modelId}:${m.variants.join("+")}`)).toEqual([
+      "amazon-bedrock/claude-opus:high+max",
+      "amazon-bedrock/claude-sonnet:",
+      "openai/gpt-astra:low+high",
+    ]);
+    expect(providers).toEqual([{ providerId: "amazon-bedrock", name: "Generali LLM Gateway (Bedrock)" }, { providerId: "openai", name: "OpenAI" }]);
+    expect(oc.modelListings).toContain(SHOP);
+    // Cached per folder.
+    const listings = oc.modelListings.length;
+    await ext.call("chat.listModels", { sessionId: "ses_cart" });
+    expect(oc.modelListings.length).toBe(listings);
+
+    await expect(ext.call("chat.setModel", { sessionId: "ses_cart", model: { providerId: "openai", modelId: "gpt-astra", variant: "high" } })).resolves.toEqual({ ok: true });
+    expect(oc.modelSwitches).toEqual([{ sessionId: "ses_cart", model: { id: "gpt-astra", providerID: "openai", variant: "high" } }]);
+    await vi.waitFor(() => expect(ext.events.some((e) => e.event === "chat.session" && e.data.sessionId === "ses_cart")).toBe(true));
+    await expect(ext.call("chat.getSession", { sessionId: "ses_cart" })).resolves.toMatchObject({ model: { modelId: "gpt-astra", variant: "high" }, modelName: "GPT Astra" });
+    const { messages } = await ext.call("chat.getMessages", { sessionId: "ses_cart", detail: true });
+    expect(messages.at(-1)).toMatchObject({ role: "notice", text: "Model: gpt-astra · high" });
+  });
+
+  it("the new requests refuse sessions outside folders where OpenCode runs Chromanche, and other agents", async () => {
+    oc.addSession({ id: "ses_elsewhere", directory: "/Users/me/other" });
+    const { ext } = await setup();
+    for (const [method, params] of [
+      ["chat.getSession", { sessionId: "ses_elsewhere" }],
+      ["chat.replyForm", { sessionId: "ses_elsewhere", formId: "frm_x", answer: {} }],
+      ["chat.replyPermission", { sessionId: "ses_elsewhere", requestId: "per_x", decision: "always" }],
+      ["chat.setModel", { sessionId: "ses_elsewhere", model: { providerId: "openai", modelId: "gpt-astra" } }],
+      ["chat.listModels", { sessionId: "mcp-claude" }],
+    ] as const) {
+      await expect(ext.call(method, params)).rejects.toThrow(/isn't in a folder|OpenCode sessions only/);
+    }
+    expect(oc.permissionReplies).toEqual([]);
+    expect(oc.modelSwitches).toEqual([]);
+  });
 });

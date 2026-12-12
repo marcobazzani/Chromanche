@@ -6,11 +6,17 @@ import type { AddressInfo } from "node:net";
 
 /**
  * A stand-in for OpenCode's local background service, speaking the parts of
- * its HTTP API Chromanche uses (sessions, messages, prompt, interrupt, the SSE
- * event stream) with the same shapes and basic auth. It writes its own
- * service.json under a temp XDG_STATE_HOME, so nothing touches a real
- * OpenCode install.
+ * its HTTP API Chromanche uses (sessions, messages, prompt, interrupt,
+ * questions (forms), permission requests, models, the SSE event stream) with
+ * the same shapes and basic auth. It writes its own service.json under a temp
+ * XDG_STATE_HOME, so nothing touches a real OpenCode install.
  */
+
+export interface FakeModelRef {
+  id: string;
+  providerID: string;
+  variant?: string;
+}
 
 export interface FakeSession {
   id: string;
@@ -20,12 +26,70 @@ export interface FakeSession {
   created: number;
   updated: number;
   archived?: number;
+  agent?: string;
+  model?: FakeModelRef;
 }
 
-type Part = { type: "text"; text: string } | { type: "reasoning"; text: string } | { type: "tool"; id: string; name: string };
+export type FakeToolState =
+  | { status: "streaming"; input: string }
+  | { status: "running"; input: Record<string, unknown>; metadata: Record<string, unknown> }
+  | { status: "completed"; input: Record<string, unknown>; content: Array<{ type: "text"; text: string }>; metadata: Record<string, unknown> }
+  | { status: "error"; input: Record<string, unknown>; error: { type: string; message: string } };
+
+type Part =
+  | { type: "text"; text: string }
+  | { type: "reasoning"; text: string; time?: { created: number; completed?: number } }
+  | { type: "tool"; id: string; name: string; state?: FakeToolState; time?: { created: number } };
+
 export type FakeMessage =
   | { type: "user"; id: string; time: { created: number }; text: string }
-  | { type: "assistant"; id: string; time: { created: number; completed?: number }; content: Part[] };
+  | { type: "assistant"; id: string; time: { created: number; completed?: number }; content: Part[]; error?: { type: string; message: string } }
+  | { type: "model-switched"; id: string; time: { created: number }; model: FakeModelRef }
+  | { type: "idle"; id: string; time: { created: number }; outcome: "succeeded" | "failed" | "interrupted"; error?: { type: string; message: string } };
+
+export interface FakeFormField {
+  key: string;
+  type: "string" | "number" | "integer" | "boolean" | "multiselect" | "external";
+  title?: string;
+  description?: string;
+  required?: boolean;
+  options?: Array<{ value: string; label: string; description?: string }>;
+  custom?: boolean;
+  default?: unknown;
+}
+
+export interface FakeForm {
+  id: string;
+  sessionID: string;
+  title: string;
+  fields: FakeFormField[];
+}
+
+export interface FakePermission {
+  id: string;
+  sessionID: string;
+  action: string;
+  resources: string[];
+  message?: string;
+}
+
+export interface FakeToolCall {
+  name: string;
+  input?: Record<string, unknown>;
+  output?: string;
+  error?: string;
+}
+
+export const FAKE_MODELS = [
+  { id: "claude-opus", providerID: "amazon-bedrock", name: "Claude Opus (EU)", type: "chat", status: "active", enabled: true, variants: [{ id: "high" }, { id: "max" }] },
+  { id: "claude-sonnet", providerID: "amazon-bedrock", name: "Claude Sonnet (EU)", type: "chat", status: "active", enabled: true, variants: [] },
+  { id: "gpt-astra", providerID: "openai", name: "GPT Astra", type: "chat", status: "active", enabled: true, variants: [{ id: "low" }, { id: "high" }] },
+  { id: "gpt-old", providerID: "openai", name: "GPT Old", type: "chat", status: "deprecated", enabled: true, variants: [] },
+];
+export const FAKE_PROVIDERS = [
+  { id: "amazon-bedrock", name: "Generali LLM Gateway (Bedrock)" },
+  { id: "openai", name: "OpenAI" },
+];
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -37,13 +101,22 @@ export class FakeOpenCode {
   sessions = new Map<string, FakeSession>();
   messages = new Map<string, FakeMessage[]>();
   active = new Set<string>();
-  permissions = new Map<string, string[]>();
+  /** Pending permission requests, by session. */
+  permissions = new Map<string, FakePermission[]>();
+  /** Pending questions, by session. */
+  forms = new Map<string, FakeForm[]>();
   prompts: Array<{ sessionId: string; text: string }> = [];
   createdIn: string[] = [];
   interrupts: string[] = [];
   requests: string[] = [];
   /** Every transcript read, with the `limit` asked for. */
   messageFetches: Array<{ sessionId: string; limit: number }> = [];
+  formReplies: Array<{ sessionId: string; formId: string; answer: unknown }> = [];
+  formCancels: Array<{ sessionId: string; formId: string }> = [];
+  permissionReplies: Array<{ sessionId: string; requestId: string; decision: string; message?: string }> = [];
+  modelSwitches: Array<{ sessionId: string; model: FakeModelRef }> = [];
+  /** `location[directory]` of each model / provider listing. */
+  modelListings: string[] = [];
   /** Test hook: what the "agent" does when a prompt arrives. */
   onPrompt?: (sessionId: string, text: string) => void;
   private server: Server;
@@ -109,7 +182,8 @@ export class FakeOpenCode {
 
   emit(type: string, data: Record<string, unknown>, directory?: string): void {
     const ev: Record<string, unknown> = { id: this.nextId("evt"), created: Date.now(), type, data };
-    const dir = directory ?? (typeof data.sessionID === "string" ? this.sessions.get(data.sessionID)?.directory : undefined);
+    const sessionID = typeof data.sessionID === "string" ? data.sessionID : (data.form as { sessionID?: string } | undefined)?.sessionID;
+    const dir = directory ?? (sessionID ? this.sessions.get(sessionID)?.directory : undefined);
     if (dir) ev.location = { directory: dir };
     const frame = `data: ${JSON.stringify(ev)}\n\n`;
     for (const s of this.streams) {
@@ -117,20 +191,55 @@ export class FakeOpenCode {
     }
   }
 
-  /** The agent answers: optional tool step, then streamed text, then the turn ends. */
-  async reply(sessionId: string, text: string, opts: { chunks?: number; tools?: string[]; delayMs?: number } = {}): Promise<string> {
+  /** The agent stops to ask (OpenCode's question tool): a pending form, announced like OpenCode does. */
+  ask(sessionId: string, form: Omit<FakeForm, "id" | "sessionID"> & { id?: string }): FakeForm {
+    const f: FakeForm = { id: form.id ?? this.nextId("frm"), sessionID: sessionId, title: form.title, fields: form.fields };
+    this.forms.set(sessionId, [...(this.forms.get(sessionId) ?? []), f]);
+    this.active.add(sessionId);
+    this.emit("form.created", { form: f });
+    return f;
+  }
+
+  /** The agent needs permission for something. */
+  askPermission(sessionId: string, p: Omit<FakePermission, "id" | "sessionID"> & { id?: string }): FakePermission {
+    const req: FakePermission = { id: p.id ?? this.nextId("per"), sessionID: sessionId, action: p.action, resources: p.resources, ...(p.message ? { message: p.message } : {}) };
+    this.permissions.set(sessionId, [...(this.permissions.get(sessionId) ?? []), req]);
+    this.active.add(sessionId);
+    this.emit("permission.asked", { ...req });
+    return req;
+  }
+
+  /**
+   * The agent answers: optional reasoning (streamed), optional tool calls
+   * (with inputs and outputs), then streamed text, then the turn ends.
+   */
+  async reply(
+    sessionId: string,
+    text: string,
+    opts: { chunks?: number; tools?: Array<string | FakeToolCall>; reasoning?: string; delayMs?: number } = {},
+  ): Promise<string> {
     const delay = opts.delayMs ?? 15;
     this.active.add(sessionId);
     this.emit("session.execution.started", { sessionID: sessionId });
     this.emit("session.status", { sessionID: sessionId, status: { type: "busy" } });
     if (opts.tools?.length) {
       const toolMsg = this.nextId("msg");
-      this.addMessage(sessionId, {
-        type: "assistant",
-        id: toolMsg,
-        time: { created: Date.now(), completed: Date.now() },
-        content: opts.tools.map((name) => ({ type: "tool" as const, id: this.nextId("tool"), name })),
-      });
+      const now = Date.now();
+      const content: Part[] = [];
+      if (opts.reasoning) content.push({ type: "reasoning", text: opts.reasoning, time: { created: now, completed: now } });
+      for (const t of opts.tools) {
+        const call = typeof t === "string" ? { name: t } : t;
+        const input = call.input ?? {};
+        const state: FakeToolState = call.error
+          ? { status: "error", input, error: { type: "tool", message: call.error } }
+          : { status: "completed", input, content: [{ type: "text", text: call.output ?? "ok" }], metadata: {} };
+        content.push({ type: "tool", id: this.nextId("call"), name: call.name, state, time: { created: now } });
+      }
+      this.addMessage(sessionId, { type: "assistant", id: toolMsg, time: { created: now, completed: now }, content });
+      if (opts.reasoning) {
+        this.emit("session.reasoning.delta", { sessionID: sessionId, assistantMessageID: toolMsg, ordinal: 0, delta: opts.reasoning });
+        this.emit("session.reasoning.ended", { sessionID: sessionId, assistantMessageID: toolMsg, ordinal: 0, text: opts.reasoning });
+      }
       this.emit("session.tool.called", { sessionID: sessionId, assistantMessageID: toolMsg });
       this.emit("session.step.ended", { sessionID: sessionId, assistantMessageID: toolMsg, finish: "tool-calls" });
       await sleep(delay);
@@ -166,6 +275,8 @@ export class FakeOpenCode {
     };
     if (s.title) out.title = s.title;
     if (s.parentID) out.parentID = s.parentID;
+    if (s.agent) out.agent = s.agent;
+    if (s.model) out.model = s.model;
     return out;
   }
 
@@ -179,6 +290,11 @@ export class FakeOpenCode {
   private send(res: ServerResponse, status: number, body: unknown): void {
     res.writeHead(status, { "content-type": "application/json" });
     res.end(JSON.stringify(body));
+  }
+
+  private noContent(res: ServerResponse): void {
+    res.writeHead(204);
+    res.end();
   }
 
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -198,6 +314,12 @@ export class FakeOpenCode {
       this.streams.add(entry);
       req.on("close", () => this.streams.delete(entry));
       return;
+    }
+
+    if (req.method === "GET" && (p === "/api/model" || p === "/api/provider")) {
+      const directory = url.searchParams.get("location[directory]") ?? "";
+      this.modelListings.push(directory);
+      return this.send(res, 200, { location: { directory }, data: p === "/api/model" ? FAKE_MODELS : FAKE_PROVIDERS });
     }
 
     if (req.method === "GET" && p === "/api/session") {
@@ -242,9 +364,56 @@ export class FakeOpenCode {
     }
 
     if ((m = p.match(/^\/api\/session\/([^/]+)\/permission$/)) && req.method === "GET") {
-      const id = decodeURIComponent(m[1]!);
-      const ids = this.permissions.get(id) ?? [];
-      return this.send(res, 200, { data: ids.map((pid) => ({ id: pid, sessionID: id, action: "bash", resources: ["npm test"] })) });
+      return this.send(res, 200, { data: this.permissions.get(decodeURIComponent(m[1]!)) ?? [] });
+    }
+
+    if ((m = p.match(/^\/api\/session\/([^/]+)\/permission\/([^/]+)\/reply$/)) && req.method === "POST") {
+      const sessionId = decodeURIComponent(m[1]!);
+      const requestId = decodeURIComponent(m[2]!);
+      const pending = this.permissions.get(sessionId) ?? [];
+      if (!pending.some((x) => x.id === requestId)) return this.send(res, 404, { message: "permission request not found" });
+      const b = await this.body(req);
+      this.permissionReplies.push({ sessionId, requestId, decision: b.decision, ...(b.message ? { message: b.message } : {}) });
+      this.permissions.set(sessionId, pending.filter((x) => x.id !== requestId));
+      this.emit("permission.replied", { sessionID: sessionId, requestID: requestId, reply: b.decision });
+      return this.noContent(res);
+    }
+
+    if ((m = p.match(/^\/api\/session\/([^/]+)\/form$/)) && req.method === "GET") {
+      return this.send(res, 200, { data: this.forms.get(decodeURIComponent(m[1]!)) ?? [] });
+    }
+
+    if ((m = p.match(/^\/api\/session\/([^/]+)\/form\/([^/]+)(\/reply)?$/)) && (req.method === "POST" || req.method === "DELETE")) {
+      const sessionId = decodeURIComponent(m[1]!);
+      const formId = decodeURIComponent(m[2]!);
+      const reply = m[3] === "/reply";
+      if ((reply && req.method !== "POST") || (!reply && req.method !== "DELETE")) return this.send(res, 405, { message: "method not allowed" });
+      const pending = this.forms.get(sessionId) ?? [];
+      if (!pending.some((f) => f.id === formId)) return this.send(res, 404, { message: "form not found" });
+      this.forms.set(sessionId, pending.filter((f) => f.id !== formId));
+      if (reply) {
+        const b = await this.body(req);
+        this.formReplies.push({ sessionId, formId, answer: b.answer });
+        this.emit("form.replied", { id: formId, sessionID: sessionId, answer: b.answer });
+      } else {
+        this.formCancels.push({ sessionId, formId });
+        this.emit("form.cancelled", { id: formId, sessionID: sessionId });
+      }
+      return this.noContent(res);
+    }
+
+    if ((m = p.match(/^\/api\/session\/([^/]+)\/model$/)) && req.method === "POST") {
+      const s = this.sessions.get(decodeURIComponent(m[1]!));
+      if (!s) return this.send(res, 404, { message: "session not found" });
+      const b = await this.body(req);
+      const model = b?.model as FakeModelRef | undefined;
+      if (!model || typeof model.id !== "string" || typeof model.providerID !== "string") return this.send(res, 400, { message: "model required" });
+      const previous = s.model;
+      s.model = model;
+      this.modelSwitches.push({ sessionId: s.id, model });
+      this.addMessage(s.id, { type: "model-switched", id: this.nextId("msg"), time: { created: Date.now() }, model });
+      this.emit("session.model.selected", { sessionID: s.id, model, ...(previous ? { previous } : {}) });
+      return this.noContent(res);
     }
 
     if ((m = p.match(/^\/api\/session\/([^/]+)\/prompt$/)) && req.method === "POST") {
