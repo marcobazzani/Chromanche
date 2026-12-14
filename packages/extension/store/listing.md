@@ -48,7 +48,7 @@ Source code and issues: https://github.com/marcobazzani/Chromanche
 
 - **Category:** Developer Tools
 - **Language:** English
-- **Store icon:** from the package (`icons/icon-128.png`)
+- **Store icon (128×128):** upload `icons/icon-128.png` here. It is a separate upload — the store does *not* take it from the package — so re-upload it whenever the icon changes
 - **Screenshots (1280×800):** `screenshot-1-chat.png`, `screenshot-2-working.png`
 - **Small promo tile (440×280):** `promo-small-440x280.png`
 - **Marquee promo tile (1400×560):** `promo-marquee-1400x560.png`

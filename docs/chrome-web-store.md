@@ -126,6 +126,14 @@ The `chrome-web-store` job is skipped while `CWS_EXTENSION_ID` is unset.
 
 ## Things to know
 
+- **The listing isn't in the package.** The API only uploads packages. The
+  store icon (a separate upload from the package's `icons/`), screenshots,
+  promo tiles, description, permission justifications and visibility live
+  in the dashboard: when `icons/icon-128.png`, `store/*.png` or the texts in
+  `store/listing.md` change, update the Store listing and Privacy tabs and
+  submit for review. Extensions can't script the dashboard (Chrome blocks
+  them on store pages); on a Mac, Chrome's *View → Developer → Allow
+  JavaScript from Apple Events* lets `osascript` drive it.
 - **Different extension ID.** The store assigns the item its own ID; the
   unpacked build (installer, dev channel) keeps the ID pinned by the
   manifest `key`. Install one or the other in a Chrome profile, not both —
