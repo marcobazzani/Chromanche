@@ -109,7 +109,7 @@ Chromanche is driven by its local MCP server; without it the side panel shows "N
 ## Distribution tab
 
 - **Payments:** free
-- **Visibility:** unlisted — only reachable through
+- **Visibility:** public (it was unlisted until v0.16.1). The link is
   https://chromewebstore.google.com/detail/chromanche/bgpheimgaccicccalceommkncnhagmmd
   (the installer, the READMEs and the MCP server's "no extension connected"
   error link to it; the URL lives in `packages/shared/src/links.ts` and

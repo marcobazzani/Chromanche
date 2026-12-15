@@ -19,8 +19,8 @@
 set -euo pipefail
 
 REPO="marcobazzani/Chromanche"
-# The extension's Chrome Web Store page (unlisted: reachable only through this
-# link). Keep in sync with packages/shared/src/links.ts — a test checks it.
+# The extension's Chrome Web Store page. Keep in sync with
+# packages/shared/src/links.ts — a test checks it.
 CHROME_WEB_STORE_URL="https://chromewebstore.google.com/detail/chromanche/bgpheimgaccicccalceommkncnhagmmd"
 CHANNEL="${CHROMANCHE_CHANNEL:-stable}"
 case "$CHANNEL" in

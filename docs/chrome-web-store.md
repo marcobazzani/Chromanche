@@ -7,11 +7,12 @@ the manifest `key`, which pins the unpacked extension's ID) and the
 the Chrome Web Store API v2. Google reviews it (usually a few days for this
 extension's permissions) and publishes it to users when approved.
 
-The listing is **unlisted**: it doesn't show up in store search, only
-through its link,
+The listing is **public**: it shows up in store search, and the installer, the
+READMEs and the MCP server's "no extension connected" error link straight to
+it,
 https://chromewebstore.google.com/detail/chromanche/bgpheimgaccicccalceommkncnhagmmd
-(item `bgpheimgaccicccalceommkncnhagmmd`), which the installer, the READMEs
-and the MCP server's "no extension connected" error point to.
+(item `bgpheimgaccicccalceommkncnhagmmd`). It went from unlisted to public
+with v0.16.1.
 
 ```
 git tag v0.16.0 → Release: E2E gate → GitHub release (+ …-chrome-web-store.zip)
@@ -98,7 +99,7 @@ The `chrome-web-store` job is skipped while `CWS_EXTENSION_ID` is unset.
 
 1. **Store item.** The API can't create items: the first version (0.15.0)
    was uploaded in the developer dashboard ("New item"), with the store
-   listing, privacy, distribution (unlisted) and test-instructions tabs
+   listing, privacy, distribution (first unlisted, public since v0.16.1) and test-instructions tabs
    filled from `packages/extension/store/listing.md`, and submitted for
    review there. The publisher's contact email must be set and verified
    (publisher settings) before anything can be submitted.
